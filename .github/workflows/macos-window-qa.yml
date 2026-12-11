@@ -1,0 +1,52 @@
+
+name: QA Dots native macOS window launch
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  macos-window:
+    if: github.head_ref == 'dots-qa-macos-window' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and open one unsigned QA window
+        working-directory: qa-macos
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build
+          bin="$(swift build --show-bin-path)/QAMac"
+          bundle="$RUNNER_TEMP/QA-Mac-Window.app"
+          marker="$RUNNER_TEMP/qa-mac-window-ready.txt"
+          mkdir -p "$bundle/Contents/MacOS"
+          cp "$bin" "$bundle/Contents/MacOS/QAMac"
+          cat > "$bundle/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>dev.xenobox.qa.macwindow</string>
+          <key>CFBundleName</key><string>QA Mac Window</string>
+          <key>CFBundleExecutable</key><string>QAMac</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          </dict></plist>
+          PLIST
+          plutil -lint "$bundle/Contents/Info.plist"
+          "$bundle/Contents/MacOS/QAMac" "$marker" > "$RUNNER_TEMP/qa-mac-window.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 25); do
+            if [ -s "$marker" ]; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$RUNNER_TEMP/qa-mac-window.log"; exit 1
+            fi
+            sleep 1
+          done
+          if [ ! -s "$marker" ]; then
+            cat "$RUNNER_TEMP/qa-mac-window.log"
+            echo 'Expected AppKit window was not reported visible'
+            exit 1
+          fi
+          grep -E '^window-visible [0-9]+x[0-9]+$' "$marker"
+
