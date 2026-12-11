@@ -1,0 +1,48 @@
+
+name: QA Dots fresh macOS npm install command discovery
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-npm-fresh-path' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Install in a temporary home and check executable discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p install-evidence "$s"/{home,tmp,cache,config}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          node_dir="$(dirname "$(command -v node)")"
+          HOME="$s/home" TMPDIR="$s/tmp" npm install -g --prefix "$s/home/.local" --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --cache "$s/cache" @xenoci/box
+          python3 - "$s" "$node_dir" <<'PY'
+          import json, pathlib, shutil, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          base = sys.argv[2] + ":/usr/bin:/bin:/usr/sbin:/sbin"
+          added = str(s/"home/.local/bin") + ":" + base
+          clean = {"HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          launcher = s/"home/.local/bin/box"
+          report = {"expected_launcher_exists": launcher.is_file(), "shell_profiles_created": sorted(p.name for p in (s/"home").glob(".*") if p.name in (".zshrc", ".bashrc", ".profile", ".bash_profile")), "default_path_resolves_box": bool(shutil.which("box", path=base)), "with_prefix_resolves_installed_launcher": shutil.which("box", path=added) == str(launcher)}
+          for label, path in [("unmodified_path", base), ("with_prefix_bin", added)]:
+              output = shutil.which("box", path=path)
+              if output != str(launcher):
+                  report[label] = {"status": "not-found" if not output else "preexisting-not-executed"}
+                  continue
+              p = subprocess.run([output, "--version"], env={**clean, "PATH": path}, capture_output=True, text=True, timeout=15)
+              report[label] = {"exit": p.returncode, "version": p.stdout.strip()}
+          pathlib.Path("install-evidence/report.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save isolated install diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-npm-fresh-path
+          path: install-evidence/report.json
+          retention-days: 3
+
