@@ -1,0 +1,76 @@
+
+name: QA Dots Box iOS deployment minimum vs simulator runtime
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  runtime-minimum:
+    if: github.head_ref == 'dots-qa-box-runtime-minimum' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - name: Compare actual Xcode deployment minimum and explicit runtime preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          printf '%s\n' "$sdk" > "$evidence/ios-simulator-sdk.txt"
+          xcrun simctl list runtimes -j > "$evidence/installed-runtimes.json"
+          minimum_high="${sdk%%.*}.0"
+          for variant in minimum-18 minimum-current; do
+            minimum=18.0
+            if [[ "$variant" == minimum-current ]]; then minimum="$minimum_high"; fi
+            root="$tmp/$variant"
+            mkdir -p "$root/Sources"
+            cat > "$root/project.yml" <<YAML
+          name: FamilyQA
+          targets:
+            FamilyQA:
+              type: application
+              platform: iOS
+              deploymentTarget: '$minimum'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.familyfixture
+                  GENERATE_INFOPLIST_FILE: YES
+          YAML
+            printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$root/Sources/App.swift"
+            (cd "$root"; xcodegen generate) > "$evidence/$variant-generate.log" 2>&1
+            xcodebuild -project "$root/FamilyQA.xcodeproj" -target FamilyQA \
+              -configuration Debug -sdk iphonesimulator -showBuildSettings -json \
+              > "$evidence/$variant-xcode.json" 2> "$evidence/$variant-xcode.stderr"
+            status=0
+            (cd "$root"; env -i PATH="$PATH" HOME="$tmp/home" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/cli/node_modules/.bin/box" test --dry-run --json --runtime 18.0) \
+              > "$evidence/$variant-box.json" 2> "$evidence/$variant-box.stderr" || status=$?
+            python3 - "$variant" "$minimum" "$evidence/$variant-xcode.json" "$evidence/$variant-box.json" "$status" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json
+          import sys
+          with open(sys.argv[3]) as f:
+              settings = json.load(f)
+          minimum = [x["buildSettings"]["IPHONEOS_DEPLOYMENT_TARGET"] for x in settings if x.get("target") == "FamilyQA"]
+          assert minimum == [sys.argv[2]], minimum
+          with open(sys.argv[4]) as f:
+              preview = json.load(f)
+          plan = preview.get("plan") or {}
+          print(json.dumps({"case": sys.argv[1], "xcode_minimum_ios": minimum, "requested_runtime": "18.0",
+                            "box_exit": int(sys.argv[5]), "box_ok": preview.get("ok"), "box_error": preview.get("error"),
+                            "runtime": plan.get("runtime"), "warnings": plan.get("warnings"), "blocker": plan.get("blocker")}))
+          PY
+          done
+      - name: Save Xcode settings and dry-run evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-runtime-minimum-diagnostics
+          path: evidence/
+          retention-days: 3
+
