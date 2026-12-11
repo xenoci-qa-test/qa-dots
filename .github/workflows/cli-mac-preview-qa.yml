@@ -1,0 +1,54 @@
+
+name: QA Dots CLI macOS preview v0.2.14
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-mac-preview:
+    if: github.head_ref == 'dots-qa-cli-mac-preview' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check public CLI Mac preview without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-mac-preview"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          cp -R qa-ios-release/. "$s/project/"
+          git -C "$s/project" init -q
+          printf '%s\n' local-only.txt > "$s/project/.gitignore"
+          printf '%s\n' synthetic-qa-marker > "$s/project/local-only.txt"
+          boxqa() {
+            env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$s/npm/node_modules/@xenoci/box/bin/box.js" "$@"
+          }
+          check() {
+            label="$1"; shift
+            code=0
+            boxqa "$@" > "$s/out/$label.txt" 2>&1 || code=$?
+            printf '\n[QA] %s exit=%s\n' "$label" "$code"
+            cat "$s/out/$label.txt"
+          }
+          check version --version
+          check ai-help ai --help
+          check build-help build --help
+          if grep -q -- '--dry-run' "$s/out/build-help.txt" && grep -q -- '--mac-app' "$s/out/build-help.txt"; then
+            check mac-preview build --path "$s/project" --scheme QADotsRelease --mac-app --dry-run
+          else
+            echo '[QA] required preview flags unavailable; not invoked'
+          fi
+      - name: Publish diagnostic transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-mac-preview-transcripts
+          path: ${{ runner.temp }}/qa-cli-mac-preview/out/
+          if-no-files-found: warn
+          retention-days: 3
+
