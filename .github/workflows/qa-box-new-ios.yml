@@ -1,0 +1,81 @@
+
+name: QA Dots Box iOS scaffolding and safe repeat
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  scaffolding:
+    if: github.head_ref == 'dots-qa-box-new-ios' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect starter/template output from an empty local folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/work"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/summary.json"
+          import hashlib, json, os, pathlib, plistlib, re, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          work = tmp / "work"
+          cli = tmp / "cli/node_modules/.bin/box"
+          clean = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "TMPDIR": str(tmp),
+                   "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          def run(label, args):
+              try:
+                  p = subprocess.run([str(cli), *args], cwd=work, env=clean, text=True,
+                      stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  return {"timeout": True}
+              (evidence / (label + ".stdout")).write_text(p.stdout)
+              (evidence / (label + ".stderr")).write_text(p.stderr)
+              return {"exit": p.returncode, "text": (p.stderr or p.stdout)[:500]}
+          help_result = run("help", ["new", "ios", "--help"])
+          result = {"help": help_result}
+          if help_result.get("exit") == 0:
+              help_text = (evidence / "help.stdout").read_text()
+              args = ["new", "ios"]
+              if re.search(r"--name\s+<[^>]+>", help_text):
+                  args += ["--name", "QAStarter"]
+              elif re.search(r"(?m)^Usage:.*(?:<NAME>|\[NAME\]|<APP_NAME>|\[APP_NAME\])", help_text):
+                  args += ["QAStarter"]
+              result["first"] = run("first", args)
+              def files():
+                  return {str(p.relative_to(work)): hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in work.rglob("*") if p.is_file() and not p.is_symlink()
+                          and p.suffix in {".swift", ".xcprivacy", ".toml", ".yml", ".pbxproj"}}
+              before = files()
+              result["starter_files"] = sorted(before)
+              manifests = []
+              for relative in before:
+                  if relative.endswith("PrivacyInfo.xcprivacy"):
+                      try:
+                          manifest = plistlib.loads((work / relative).read_bytes())
+                          manifests.append({"path": relative, "keys": sorted(manifest),
+                                            "tracking": manifest.get("NSPrivacyTracking")})
+                      except Exception:
+                          manifests.append({"path": relative, "parse_error": True})
+              result["manifests"] = manifests
+              if result["first"].get("exit") == 0 and before:
+                  marker = work / "KEEP-QA.txt"
+                  marker.write_text("synthetic customer note\n")
+                  result["repeat"] = run("repeat", args)
+                  after = files()
+                  result["changed_existing"] = sorted(k for k in before if after.get(k) != before[k])
+                  result["marker_intact"] = marker.exists() and marker.read_text() == "synthetic customer note\n"
+          print(json.dumps(result, ensure_ascii=False, indent=2))
+          PY
+      - name: Save local starter results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-new-ios-starter
+          path: evidence/
+          retention-days: 3
+
