@@ -1,0 +1,56 @@
+
+name: QA Dots CLI npm package operating-system matrix
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.head_ref == 'dots-qa-npm-package-matrix' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify packaged executables without running them
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p package-evidence "$s/npm"
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          python3 - "$s/npm/node_modules/@xenoci/box" <<'PY'
+          import hashlib, json, pathlib, re, subprocess, sys
+          pkg = pathlib.Path(sys.argv[1])
+          vendor = pkg/"vendor"
+          sums = {}
+          for line in (vendor/"SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              match = re.fullmatch(r"([a-fA-F0-9]{64})\s+\*?([A-Za-z0-9_.-]+)", line.strip())
+              if match:
+                  digest, name = match.groups()
+                  sums[name] = digest.lower()
+          expected = [f"box-{os}-{arch}" + (".exe" if os == "windows" else "") for os in ("darwin", "linux", "windows") for arch in ("x86_64", "arm64")]
+          rows = []
+          for name in expected:
+              p = vendor/name
+              row = {"name": name, "present": p.is_file() and not p.is_symlink(), "has_manifest_entry": name in sums}
+              if row["present"]:
+                  sha = hashlib.sha256()
+                  with p.open("rb") as f:
+                      for chunk in iter(lambda: f.read(1024*1024), b""):
+                          sha.update(chunk)
+                  row["sha256_matches"] = sha.hexdigest() == sums.get(name)
+                  row["format"] = subprocess.check_output(["file", "-b", str(p)], text=True, timeout=6).strip()
+              rows.append(row)
+          report = {"version": json.loads((pkg/"package.json").read_text())["version"], "matrix": rows}
+          pathlib.Path("package-evidence/matrix.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save package matrix
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-npm-package-matrix
+          path: package-evidence/matrix.json
+          retention-days: 3
+
