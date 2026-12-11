@@ -1,0 +1,72 @@
+
+name: QA Dots native Swift project in iosApp folder
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  native-iosapp-detection:
+    if: github.head_ref == 'dots-qa-iosapp-native-detection' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Generate one native app and compare two parent folder names
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          helper="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/template/Sources"
+          cat > "$tmp/template/project.yml" <<'YAML'
+          name: NativeQA
+          targets:
+            NativeQA:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.nativefixture
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/template/Sources/App.swift"
+          (cd "$tmp/template"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          for folder in ios iosApp; do
+            root="$tmp/case-$folder"
+            mkdir -p "$root"
+            ditto "$tmp/template" "$root/$folder"
+            (cd "$root/$folder"; xcodebuild -list -json -project NativeQA.xcodeproj) > "$evidence/$folder-xcode.json" 2> "$evidence/$folder-xcode.stderr"
+            python3 "$helper" "$root" --json > "$evidence/$folder-plan.json"
+            shasum -a 256 "$root/$folder/NativeQA.xcodeproj/project.pbxproj" | awk '{print $1}' > "$evidence/$folder.sha"
+          done
+          cmp "$evidence/ios.sha" "$evidence/iosApp.sha"
+          python3 - "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for case in ("ios", "iosApp"):
+              xcode = json.loads((root / f"{case}-xcode.json").read_text())["project"]
+              assert "NativeQA" in xcode["targets"] and "NativeQA" in xcode["schemes"], xcode
+              plan = json.loads((root / f"{case}-plan.json").read_text())
+              print(json.dumps({"folder": case, "identical_project_sha": (root / f"{case}.sha").read_text().strip(),
+                                "xcode_schemes": xcode["schemes"], "helper_stack": plan["stack"],
+                                "helper_mac": plan["steps"][2]["on_mac"]}))
+          PY
+      - name: Save comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: iosapp-native-detection-diagnostics
+          path: evidence/
+          retention-days: 3
+
