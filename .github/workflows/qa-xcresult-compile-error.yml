@@ -1,0 +1,104 @@
+
+name: QA Dots xcresult compile failure before XCTest
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-compile-error:
+    if: github.head_ref == 'dots-qa-xcresult-compile-error' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare a passing test and a compile failure before execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testPassingControl() {
+                  XCTAssertEqual(2 + 2, 4)
+              }
+          }
+          SWIFT
+          for case in passing compile-error; do
+            work="$tmp/$case"
+            mkdir -p "$work"
+            cp -R "$tmp/Tests" "$tmp/project.yml" "$work/"
+            if [[ "$case" == compile-error ]]; then
+              printf '%s\n' 'let brokenForEvidence: Int = "not an integer"' > "$work/Tests/Broken.swift"
+            fi
+            (cd "$work"; xcodegen generate) > "$evidence/$case-generate.log" 2>&1
+            status=0
+            (cd "$work"; xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+              -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+              -derivedDataPath "$work/Derived" -resultBundlePath "$work/Result.xcresult" \
+              CODE_SIGNING_ALLOWED=NO test) > "$evidence/$case-xcode.log" 2>&1 || status=$?
+            printf '%s\n' "$status" > "$evidence/$case-xcode-exit.txt"
+            if [[ "$case" == passing ]]; then test "$status" -eq 0; else test "$status" -ne 0; fi
+            test -d "$work/Result.xcresult"
+            for view in build-results test-results; do
+              view_status=0
+              args=("$view")
+              if [[ "$view" == test-results ]]; then args+=("summary"); fi
+              xcrun xcresulttool get "${args[@]}" --path "$work/Result.xcresult" \
+                > "$evidence/$case-$view.json" 2> "$evidence/$case-$view.stderr" || view_status=$?
+              printf '%s\n' "$view_status" > "$evidence/$case-$view-exit.txt"
+            done
+          done
+          python3 - "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for case in ("passing", "compile-error"):
+              row = {"case": case, "xcode_exit": int((root / f"{case}-xcode-exit.txt").read_text())}
+              for view in ("build-results", "test-results"):
+                  raw = (root / f"{case}-{view}.json").read_text()
+                  try:
+                      data = json.loads(raw)
+                  except ValueError:
+                      data = {}
+                  row[view] = {"exit": int((root / f"{case}-{view}-exit.txt").read_text()),
+                               "mentions_broken_source": "Broken.swift" in raw,
+                               "counts": {k: data[k] for k in ("passedTests", "failedTests", "skippedTests", "totalTestCount") if k in data},
+                               "stderr": (root / f"{case}-{view}.stderr").read_text().splitlines()[:2]}
+              log = (root / f"{case}-xcode.log").read_text()
+              row["compiler_diagnostic"] = "Broken.swift" in log and "error:" in log
+              print(json.dumps(row))
+          PY
+      - name: Save build and test result diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-compile-error-evidence
+          path: evidence/
+          retention-days: 3
+
