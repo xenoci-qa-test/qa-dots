@@ -1,0 +1,105 @@
+
+name: QA Dots XCTest duplicate attachment names
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-duplicate-attachment:
+    if: github.head_ref == 'dots-qa-xcresult-duplicate-attachment' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify duplicate names from two failing tests remain distinct
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence/attachments"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              private func record(_ value: String) {
+                  let attachment = XCTAttachment(data: Data(value.utf8),
+                                                 uniformTypeIdentifier: "public.plain-text")
+                  attachment.name = "qa-shared-name"
+                  attachment.lifetime = .keepAlways
+                  add(attachment)
+                  XCTFail("intentional-failure-" + value)
+              }
+              func testAlphaAttachment() { record("qa-payload-alpha") }
+              func testBetaAttachment() { record("qa-payload-beta") }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          status=0
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$evidence/xcode-test.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status" | tee "$evidence/outcome.txt"
+          test "$status" -ne 0
+          test -d "$tmp/Result.xcresult"
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" \
+            --output-path "$evidence/attachments" | tee "$evidence/export.log"
+          python3 - "$evidence" <<'PY' | tee "$evidence/validation.txt"
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          result = json.loads((evidence / "test-summary.json").read_bytes())
+          assert result["failedTests"] == 2, result
+          expected = {b"qa-payload-alpha": "testAlphaAttachment", b"qa-payload-beta": "testBetaAttachment"}
+          attachments = evidence / "attachments"
+          found = {}
+          for path in attachments.rglob("*"):
+              if path.is_file():
+                  payload = path.read_bytes()
+                  if payload in expected:
+                      found[expected[payload]] = path.name
+          assert set(found) == set(expected.values()) and len(set(found.values())) == 2, found
+          manifest_file = attachments / "manifest.json"
+          manifest = json.loads(manifest_file.read_bytes()) if manifest_file.is_file() else []
+          records = manifest if isinstance(manifest, list) else manifest.get("tests", [])
+          linked = {}
+          for test, filename in found.items():
+              linked[test] = any(test in json.dumps(entry.get("testIdentifier", "")) and
+                                 filename in json.dumps(entry.get("attachments", []))
+                                 for entry in records if isinstance(entry, dict))
+          print(json.dumps({"failed_tests": result["failedTests"], "exported_filenames": found,
+                            "manifest_found": manifest_file.is_file(), "linked_to_own_test": linked}))
+          PY
+      - name: Save XCTest summary, attachment, and logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-duplicate-attachment-names
+          path: evidence/
+          retention-days: 3
+
