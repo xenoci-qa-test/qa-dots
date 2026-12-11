@@ -1,0 +1,44 @@
+
+name: QA Dots iPhone light and dark screenshots
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  ios-appearance:
+    if: github.head_ref == 'dots-qa-ios-appearance' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Launch in both appearances and capture the primary screen
+        working-directory: qa-ios-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/qa-devices.json"
+          device="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["devices"]; print(next(x["udid"] for k,xs in reversed(list(d.items())) if ".iOS-" in k for x in xs if x["name"].startswith("iPhone") and x.get("isAvailable")))' "$RUNNER_TEMP/qa-devices.json")"
+          xcrun simctl bootstatus "$device" -b
+          derived="$RUNNER_TEMP/qa-appearance-derived"
+          xcodebuild -project QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Release -sdk iphonesimulator -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO build
+          xcrun simctl install "$device" "$derived/Build/Products/Release-iphonesimulator/QADotsRelease.app"
+          xcrun simctl status_bar "$device" override --time "9:41"
+          shots="$RUNNER_TEMP/qa-appearance"
+          mkdir -p "$shots"
+          for mode in light dark; do
+            xcrun simctl ui "$device" appearance "$mode"
+            xcrun simctl launch --terminate-running-process "$device" dev.xenobox.qa.dots.release
+            sleep 3
+            xcrun simctl io "$device" screenshot --display=1 "$shots/$mode.png"
+          done
+          swift CheckAppearance.swift "$shots/light.png" "$shots/dark.png"
+      - name: Publish both screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-ios-light-dark
+          path: ${{ runner.temp }}/qa-appearance/*.png
+          if-no-files-found: warn
+          retention-days: 3
+
