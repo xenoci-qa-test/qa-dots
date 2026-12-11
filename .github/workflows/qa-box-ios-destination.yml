@@ -2,7 +2,7 @@
 name: QA Dots Box iOS destination validation
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -89,7 +89,7 @@ jobs:
           ]:
               flags = ["--destination", destination]
               xc = subprocess.run(["xcodebuild", "-project", "QATestAction.xcodeproj", "-scheme", scheme,
-                                   "-destination-timeout", "1", *flags, "-showBuildSettings", "-json"],
+                                   "-destination-timeout", "1", "-destination", destination, "-showBuildSettings", "-json"],
                                   cwd=root, capture_output=True, text=True, timeout=35)
               (out / f"{case}-xcode.stdout").write_text(xc.stdout, encoding="utf-8")
               # Keep only the first error to avoid including simulator identifiers from Xcode's list.
