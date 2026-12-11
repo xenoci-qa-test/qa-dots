@@ -1,0 +1,61 @@
+
+name: QA Dots XcodeGen versus Tuist preview before generation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-ios-projectgen-plans' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare code generator planning with no project files present
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p generator-evidence "$s"/{home,tmp,config,npm}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          env = {"PATH":os.environ["PATH"],"HOME":str(s/"home"),"TMPDIR":str(s/"tmp"),"BOX_CONFIG_DIR":str(s/"config"),"BOX_TELEMETRY":"0","DO_NOT_TRACK":"1","LC_ALL":"C"}
+          cli = s/"npm/node_modules/@xenoci/box/bin/box.js"
+          for label in ("xcodegen-valid","unrelated-yaml","tuist-alone","tuist-with-setup"):
+              root = s/label
+              (root/"Sources").mkdir(parents=True)
+              (root/"Sources/Fixture.swift").write_text('import SwiftUI\n@main struct Fixture: App { var body: some Scene { WindowGroup { Text("QA") } } }\n')
+              if label == "xcodegen-valid":
+                  (root/"project.yml").write_text("name: QAGenerator\ntargets:\n  QAGenerator:\n    type: application\n    platform: iOS\n    sources: [Sources]\n")
+              elif label == "unrelated-yaml":
+                  (root/"project.yml").write_text("description: Local inventory configuration\nitems: [notes]\n")
+              else:
+                  (root/"Project.swift").write_text('import ProjectDescription\nlet project = Project(name: "QAGenerator")\n')
+              if label == "tuist-with-setup":
+                  (root/".box").mkdir()
+                  (root/".box/setup").write_text("#!/bin/sh\ntuist generate --no-open\nprintf 'ran' > marker-setup-ran.txt\n")
+              p = subprocess.run(["node",str(cli),"build","--dry-run","--json"], cwd=root, env=env, capture_output=True, text=True, timeout=18)
+              txt = p.stdout.replace(str(s),"<qa-tmp>")
+              err = p.stderr.replace(str(s),"<qa-tmp>")
+              pathlib.Path("generator-evidence",label+".txt").write_text(txt+"\nSTDERR:\n"+err)
+              events = []
+              try: events.append(json.loads(txt))
+              except ValueError:
+                  for line in txt.splitlines():
+                      try: events.append(json.loads(line))
+                      except ValueError: pass
+              final = next((e for e in reversed(events) if isinstance(e,dict) and "plan" in e), {})
+              plan = final.get("plan") or {}
+              print(json.dumps({"case":label,"exit":p.returncode,"ok":final.get("ok"),"project":plan.get("project"),"prepare":plan.get("prepare"),"warnings":plan.get("warnings"),"blocker":plan.get("blocker"),"error":str(final.get("error") or err.strip())[:500],"setup_executed":(root/"marker-setup-ran.txt").exists()}))
+          PY
+      - name: Save generator preview diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-ios-projectgen-plans
+          path: generator-evidence/
+          retention-days: 3
+
