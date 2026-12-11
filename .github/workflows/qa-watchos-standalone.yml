@@ -1,0 +1,71 @@
+
+name: QA Dots standalone watchOS build
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  watch-build:
+    if: github.head_ref == 'dots-qa-watchos-standalone' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Check the watchOS SDK and build a standalone SwiftUI app
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          xcodebuild -showsdks | tee "$evidence/sdk-catalog.txt"
+          xcrun --sdk watchos --show-sdk-version 2>&1 | tee "$evidence/watchos-sdk.txt"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAWatch
+          targets:
+            QAWatch:
+              type: application
+              platform: watchOS
+              deploymentTarget: '10.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.watchfixture
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_WKApplication: YES
+                  INFOPLIST_KEY_WKWatchOnly: YES
+                  TARGETED_DEVICE_FAMILY: 4
+          schemes:
+            QAWatch:
+              build:
+                targets:
+                  QAWatch: all
+          YAML
+          cat > "$tmp/Sources/QAWatchApp.swift" <<'SWIFT'
+          import SwiftUI
+          @main
+          struct QAWatchApp: App {
+              var body: some Scene { WindowGroup { Text("QA Watch") } }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QAWatch.xcodeproj -scheme QAWatch \
+            -configuration Release -destination 'generic/platform=watchOS' \
+            -derivedDataPath "$tmp/Derived" "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/products/QAWatch.app"
+          test -x "$app/QAWatch"
+          xcrun vtool -show-build "$app/QAWatch" | tee "$evidence/watch-platform.txt"
+          grep -Eq 'platform[[:space:]]+WATCHOS$' "$evidence/watch-platform.txt"
+          plutil -extract WKWatchOnly raw -o - "$app/Info.plist" | tee "$evidence/watch-only.txt"
+          grep -qx 'true' "$evidence/watch-only.txt"
+          echo 'Standalone watchOS platform and metadata verified.'
+      - name: Save SDK checks and build evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: standalone-watchos-build
+          path: evidence/
+          retention-days: 3
+
