@@ -1,0 +1,48 @@
+
+name: QA Dots Xcode project and output paths with spaces and Korean
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcode-paths:
+    if: github.head_ref == 'dots-qa-xcode-unicode-paths' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 70f1ec45bd094f675088e59156dd1ceedcca2a2f
+          path: qa-fixture
+          persist-credentials: false
+      - name: Build and validate the app under paths containing Korean and spaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          root="$(mktemp -d)/한글 프로젝트 QA"
+          source="$root/앱 소스"
+          products="$root/빌드 산출물"
+          derived="$root/Xcode 중간 파일"
+          mkdir -p "$source"
+          ditto qa-fixture/qa-ios-release "$source"
+          xcodebuild -quiet -project "$source/QADotsRelease.xcodeproj" \
+            -scheme QADotsRelease -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$derived" "CONFIGURATION_BUILD_DIR=$products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee evidence/xcodebuild.log
+          app="$products/QADotsRelease.app"
+          test -x "$app/Contents/MacOS/QADotsRelease"
+          test -s "$app/Contents/Info.plist"
+          plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist" | tee evidence/bundle-executable.txt
+          grep -qx 'QADotsRelease' evidence/bundle-executable.txt
+          xcrun lipo -archs "$app/Contents/MacOS/QADotsRelease" | tee evidence/architectures.txt
+          printf '%s\n' 'source=앱 소스' 'output=빌드 산출물' 'derived=Xcode 중간 파일' | tee evidence/path-check.txt
+      - name: Save verification metadata and logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcode-unicode-paths
+          path: evidence/
+          retention-days: 3
+
