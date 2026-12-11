@@ -1,0 +1,49 @@
+
+name: QA Dots Swift 6 concurrency diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  swift6-diagnostics:
+    if: github.head_ref == 'dots-qa-swift6-diagnostics' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare Swift 5 compatibility mode and Swift 6 concurrency checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          tmp="$(mktemp -d)"
+          cat > "$tmp/Legacy.swift" <<'SWIFT'
+          private var counter = 0
+          func increment() { counter += 1 }
+          SWIFT
+          cat > "$tmp/Isolated.swift" <<'SWIFT'
+          actor Counter {
+              private var value = 0
+              func increment() -> Int {
+                  value += 1
+                  return value
+              }
+          }
+          SWIFT
+          swiftc --version | tee evidence/toolchain.txt
+          swiftc -parse-as-library -swift-version 5 -typecheck "$tmp/Legacy.swift" 2>&1 | tee evidence/swift5-legacy.log
+          strict_exit=0
+          swiftc -parse-as-library -swift-version 6 -typecheck "$tmp/Legacy.swift" > evidence/swift6-legacy.log 2>&1 || strict_exit=$?
+          cat evidence/swift6-legacy.log
+          test "$strict_exit" -ne 0
+          grep -E 'shared mutable state|concurrency-safe' evidence/swift6-legacy.log
+          swiftc -parse-as-library -swift-version 6 -typecheck "$tmp/Isolated.swift" 2>&1 | tee evidence/swift6-isolated.log
+          printf 'swift5_legacy=0 swift6_legacy=%s swift6_isolated=0\n' "$strict_exit" | tee evidence/outcome.txt
+      - name: Save diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: swift6-concurrency-diagnostics
+          path: evidence/
+          retention-days: 3
+
