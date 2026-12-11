@@ -1,0 +1,45 @@
+
+name: QA Dots XcodeGen on assigned Mac runner
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  generate:
+    if: github.head_ref == 'dots-qa-native-xcodegen' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Generate a simple project if XcodeGen is already installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p xcodegen-evidence
+          python3 - <<'PY'
+          import json, pathlib, shutil, subprocess, tempfile
+          out = pathlib.Path("xcodegen-evidence")
+          report = {"xcodegen_available": shutil.which("xcodegen") is not None, "tuist_available": shutil.which("tuist") is not None, "cocoapods_available": shutil.which("pod") is not None}
+          if report["xcodegen_available"]:
+              with tempfile.TemporaryDirectory() as folder:
+                  p = pathlib.Path(folder)
+                  (p/"Sources").mkdir()
+                  (p/"Sources/Fixture.swift").write_text('import SwiftUI\n@main struct Fixture: App { var body: some Scene { WindowGroup { Text("QA") } } }\n')
+                  (p/"project.yml").write_text("name: QAGenerator\ntargets:\n  QAGenerator:\n    type: application\n    platform: iOS\n    sources: [Sources]\n    settings:\n      base:\n        PRODUCT_BUNDLE_IDENTIFIER: dev.example.qa.generator\n        GENERATE_INFOPLIST_FILE: YES\n")
+                  gen = subprocess.run(["xcodegen","generate"],cwd=p,capture_output=True,text=True,timeout=20)
+                  report["generator_exit"] = gen.returncode
+                  report["project_generated"] = (p/"QAGenerator.xcodeproj/project.pbxproj").is_file()
+                  if report["project_generated"]:
+                      q = subprocess.run(["xcodebuild","-list","-json","-project","QAGenerator.xcodeproj"],cwd=p,capture_output=True,text=True,timeout=25)
+                      report["xcode_list_exit"] = q.returncode
+                      if q.returncode == 0: report["schemes"] = json.loads(q.stdout).get("project",{}).get("schemes",[])
+          (out/"result.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save tool availability and generated scheme names
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-native-xcodegen
+          path: xcodegen-evidence/
+          retention-days: 3
+
