@@ -1,0 +1,12 @@
+
+name: QA Dots reusable caller
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  call-mac-check:
+    if: github.head_ref == 'dots-qa-reusable' && github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/reusable-mac-check.yml
+

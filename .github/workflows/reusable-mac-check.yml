@@ -1,0 +1,20 @@
+
+name: QA Dots reusable Mac check
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  mac-swift-tests:
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native runner and run the fixture tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -sm
+          swift --version
+          swift test
+
