@@ -1,0 +1,55 @@
+
+name: QA Dots Xcode xcresult for both Swift test frameworks
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-mixed-xcresult' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f59c3ae311f0214e9836bd26182f7f504fc53583
+          path: known-package
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4947cf666af520b35733629c2ffd1aee3f98d27c
+          path: xctest-base
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a83682b5cd65f405523a25e2016c701eb8f83135
+          path: swift-testing-base
+          persist-credentials: false
+      - name: Run iOS tests and read xcresult counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p xcresult-evidence ios-package/Tests/QADotsTests
+          out="$PWD/xcresult-evidence"
+          cp -R known-package/Package.swift known-package/Sources ios-package/
+          cp xctest-base/qa-skip-diagnostic/Tests/QADotsTests/CounterTests.swift ios-package/Tests/QADotsTests/
+          cp swift-testing-base/qa-mixed-diagnostic/Tests/QADotsTests/SwiftTestingFixture.swift ios-package/Tests/QADotsTests/
+          cd ios-package
+          scheme="$(xcodebuild -list -json | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d.get("workspace",d.get("project",{})).get("schemes",[]); print(next(x for x in ("QADots","QADots-Package") if x in s))')"
+          result="$RUNNER_TEMP/qa-mixed-native.xcresult"
+          rc=0
+          xcodebuild -quiet test -scheme "$scheme" -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest' -parallel-testing-enabled NO -resultBundlePath "$result" CODE_SIGNING_ALLOWED=NO > "$out/xcodebuild.log" 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$out/xcodebuild-exit.txt"
+          if [ ! -d "$result" ]; then tail -25 "$out/xcodebuild.log"; exit 1; fi
+          xcrun xcresulttool get test-results summary --path "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); keys=("totalTestCount","passedTests","failedTests","skippedTests","expectedFailures"); print(json.dumps({k:d.get(k) for k in keys}))' | tee "$out/counts.json"
+          xcrun xcresulttool get test-results tests --path "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); names={"testCounterStartsAtZero","testUnsupportedFixtureIsSkipped","swiftTestingCounterStartsAtZero"}; found=[]; walk=list(d.get("testNodes",[])); exec("while walk:\n n=walk.pop(); walk.extend(n.get(\"children\",[]))\n if any(x in n.get(\"name\",\"\") for x in names): found.append({\"name\":n.get(\"name\"),\"result\":n.get(\"result\")})"); print(json.dumps(found))' | tee "$out/named-results.json"
+          exit "$rc"
+      - name: Save xcresult counts alongside the build log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-mixed-xcresult
+          path: xcresult-evidence/
+          retention-days: 3
+
