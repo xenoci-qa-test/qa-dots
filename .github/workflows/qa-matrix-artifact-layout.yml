@@ -1,0 +1,51 @@
+
+name: QA Dots collect same-named results from matrix jobs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-matrix-artifact-layout' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      matrix:
+        leg: [mobile, desktop]
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Write same filename with a matrix-specific payload
+        shell: bash
+        env:
+          CASE_LABEL: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf 'QA 결과: %s\n' "$CASE_LABEL" > evidence/result.txt
+      - name: Upload one artifact per matrix leg
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-matrix-evidence-${{ matrix.leg }}
+          path: evidence/result.txt
+          if-no-files-found: error
+          retention-days: 3
+  collect:
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Download matching artifacts into separate directories
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: qa-matrix-evidence-*
+          path: incoming
+          merge-multiple: false
+      - name: Verify that equal basenames did not overwrite each other
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'QA 결과: mobile' | cmp - incoming/qa-matrix-evidence-mobile/result.txt
+          printf '%s\n' 'QA 결과: desktop' | cmp - incoming/qa-matrix-evidence-desktop/result.txt
+          test "$(find incoming -name result.txt -type f | wc -l | tr -d ' ')" -eq 2
+          printf '%s\n' 'Verified two independent matrix artifacts with the same basename.'
+
