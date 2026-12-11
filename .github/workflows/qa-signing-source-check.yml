@@ -1,0 +1,77 @@
+
+name: QA Dots offline signing project diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  signing-source:
+    if: github.head_ref == 'dots-qa-signing-source-check' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare missing team, missing entitlement file, and source-only control
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          script="$PWD/public-skills/skills/ios-signing-check/scripts/check_signing.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/empty-profiles" "$tmp/home"
+          for variant in no-team missing-entitlements control; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources"
+            cat > "$work/project.yml" <<'YAML'
+          name: QASigning
+          targets:
+            QASigning:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.signingfixture
+                  CODE_SIGN_STYLE: Automatic
+          schemes:
+            QASigning:
+              build:
+                targets:
+                  QASigning: all
+          YAML
+            if [[ "$variant" != no-team ]]; then
+              python3 - "$work/project.yml" "$variant" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          original = p.read_text()
+          replacement = "        CODE_SIGN_STYLE: Automatic\n        DEVELOPMENT_TEAM: QA00000000\n"
+          if sys.argv[2] == "missing-entitlements":
+              replacement += "        CODE_SIGN_ENTITLEMENTS: Missing.entitlements\n"
+          p.write_text(original.replace("        CODE_SIGN_STYLE: Automatic\n", replacement))
+          PY
+            fi
+            printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$work/Sources/App.swift"
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            status=0
+            env -i PATH="$PATH" HOME="$tmp/home" LC_ALL=C python3 "$script" "$work" \
+              --scheme QASigning --configuration Release --profiles-dir "$tmp/empty-profiles" --json \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s\n' "$variant" "$status" | tee -a "$evidence/exits.txt"
+            python3 -m json.tool "$evidence/$variant.json"
+          done
+      - name: Save synthetic signing source diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-signing-source-diagnostics
+          path: evidence/
+          retention-days: 3
+
