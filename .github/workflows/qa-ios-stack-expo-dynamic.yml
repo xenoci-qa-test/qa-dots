@@ -1,0 +1,78 @@
+
+name: QA Dots iOS helper dynamic Expo config precedence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expo-dynamic:
+    if: github.head_ref == 'dots-qa-ios-stack-expo-dynamic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare helper findings with Expo's resolved bundle identifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          script="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence"
+          npm install --prefix "$tmp/resolver" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @expo/config@12.0.14 > "$evidence/npm.log" 2>&1
+          for variant in static override-removes override-adds; do
+            work="$tmp/$variant"
+            mkdir -p "$work"
+            printf '%s\n' '{"name":"qa-expodynamic","version":"1.0.0","dependencies":{"expo":"54.0.38","react-native":"0.81.5"}}' > "$work/package.json"
+            if [[ "$variant" == override-adds ]]; then
+              printf '%s\n' '{"expo":{"name":"QA Expo","slug":"qa-expodynamic"}}' > "$work/app.json"
+              cat > "$work/app.config.js" <<'JS'
+          module.exports = ({ config }) => ({
+            ...config, ios: { ...(config.ios || {}), bundleIdentifier: "dev.xenobox.qa.dynamicfixture" }
+          });
+          JS
+            else
+              printf '%s\n' '{"expo":{"name":"QA Expo","slug":"qa-expodynamic","ios":{"bundleIdentifier":"dev.xenobox.qa.staticfixture"}}}' > "$work/app.json"
+              if [[ "$variant" == override-removes ]]; then
+                cat > "$work/app.config.js" <<'JS'
+          module.exports = ({ config }) => {
+            const ios = { ...(config.ios || {}) };
+            delete ios.bundleIdentifier;
+            return { ...config, ios };
+          };
+          JS
+              fi
+            fi
+            node - "$tmp/resolver/node_modules/@expo/config" "$work" <<'JS' > "$evidence/$variant-resolved.json"
+          const { getConfig } = require(process.argv[2]);
+          const { exp } = getConfig(process.argv[3], { skipSDKVersionRequirement: true });
+          console.log(JSON.stringify({ bundleIdentifier: exp.ios?.bundleIdentifier ?? null }));
+          JS
+            status=0
+            python3 "$script" "$work" --json > "$evidence/$variant-helper.json" \
+              2> "$evidence/$variant-helper.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant-resolved.json" "$evidence/$variant-helper.json" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              resolved = json.load(f)
+          with open(sys.argv[4]) as f:
+              helper = json.load(f)
+          print(json.dumps({"case": sys.argv[1], "helper_exit": int(sys.argv[2]), "expo_resolved": resolved,
+             "helper_findings": [x for x in helper.get("findings", []) if x.get("check") == "expo_bundle_identifier"]}))
+          PY
+          done
+      - name: Save synthetic Expo config comparisons
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-helper-expo-dynamic-config
+          path: evidence/
+          retention-days: 3
+
