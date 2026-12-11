@@ -1,0 +1,72 @@
+
+name: QA Dots MAUI declared target framework
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  maui-target-framework:
+    if: github.head_ref == 'dots-qa-maui-target-framework' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare the project XML with generated Mac commands
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - "$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py" <<'PY' | tee evidence/comparison.jsonl
+          import json
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          cases = (
+              ("maui-net9", "net9.0-ios", True),
+              ("maui-net10", "net10.0-ios", True),
+              ("plain-dotnet-ios", "net10.0-ios", False),
+          )
+          evidence = Path("evidence")
+          with tempfile.TemporaryDirectory() as tmp:
+              for label, framework, use_maui in cases:
+                  root = Path(tmp, label)
+                  root.mkdir()
+                  flag = "<UseMaui>true</UseMaui><SingleProject>true</SingleProject>" if use_maui else ""
+                  project = root / "QA.csproj"
+                  project.write_text(
+                      '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                      f'<TargetFramework>{framework}</TargetFramework><OutputType>Exe</OutputType>'
+                      f'{flag}</PropertyGroup></Project>\n', encoding="utf-8")
+                  parsed = ET.parse(project).getroot()
+                  declared = parsed.findtext("./PropertyGroup/TargetFramework")
+                  explicit_maui = parsed.findtext("./PropertyGroup/UseMaui") == "true"
+                  report = subprocess.run([sys.executable, sys.argv[1], str(root), "--json"],
+                                          capture_output=True, text=True, timeout=15)
+                  (evidence / f"{label}.csproj").write_text(project.read_text(encoding="utf-8"), encoding="utf-8")
+                  (evidence / f"{label}.json").write_text(report.stdout, encoding="utf-8")
+                  (evidence / f"{label}.stderr").write_text(report.stderr, encoding="utf-8")
+                  data = json.loads(report.stdout)
+                  mac = [row["on_mac"] for row in data["steps"] if "dotnet " in row["on_mac"]]
+                  suggested = sorted(set(re.findall(r"-f\s+(net[\d.]+-ios)", " ".join(mac))))
+                  print(json.dumps({"case": label, "declared_framework": declared, "use_maui": explicit_maui,
+                                    "stack": data["stack"], "mac_commands": mac, "suggested_ios_frameworks": suggested,
+                                    "helper_exit": report.returncode}))
+          PY
+      - name: Save source-only diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: maui-target-framework-diagnostics
+          path: evidence/
+          retention-days: 3
+
