@@ -1,0 +1,108 @@
+
+name: QA Dots relocated prebuilt XCTest products
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  prebuilt-relocated:
+    if: github.head_ref == 'dots-qa-xctestrun-relocated' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Run the same prebuilt XCTest before and after moving products
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testPassingControl() {
+                  XCTAssertEqual(2 + 2, 4)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build.log" 2>&1
+          manifest="$(find "$tmp/Derived/Build/Products" -name '*.xctestrun' -print | sed -n '1p')"
+          test -f "$manifest"
+          manifest_name="$(basename "$manifest")"
+          shasum -a 256 "$manifest" | awk '{print $1}' > "$evidence/manifest-before.sha"
+          for case in original relocated; do
+            if [[ "$case" == relocated ]]; then
+              mkdir -p "$tmp/옮긴 테스트"
+              mv "$tmp/Derived/Build/Products" "$tmp/옮긴 테스트/Products"
+              manifest="$tmp/옮긴 테스트/Products/$manifest_name"
+              test ! -e "$tmp/Derived/Build/Products"
+              test -f "$manifest"
+              printf '%s\n' 'original-products-absent' > "$evidence/relocation.txt"
+            fi
+            status=0
+            xcodebuild -quiet -xctestrun "$manifest" -destination 'platform=macOS,arch=arm64' \
+              -parallel-testing-enabled NO -resultBundlePath "$tmp/$case.xcresult" \
+              CODE_SIGNING_ALLOWED=NO test-without-building > "$evidence/$case-xcode.log" 2>&1 || status=$?
+            printf '%s\n' "$status" > "$evidence/$case-xcode-exit.txt"
+            summary_status=0
+            xcrun xcresulttool get test-results summary --path "$tmp/$case.xcresult" \
+              > "$evidence/$case-summary.json" 2> "$evidence/$case-summary.stderr" || summary_status=$?
+            printf '%s\n' "$summary_status" > "$evidence/$case-summary-exit.txt"
+          done
+          shasum -a 256 "$manifest" | awk '{print $1}' > "$evidence/manifest-after.sha"
+          cmp "$evidence/manifest-before.sha" "$evidence/manifest-after.sha"
+          python3 - "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for case in ("original", "relocated"):
+              try:
+                  data = json.loads((root / f"{case}-summary.json").read_text())
+              except ValueError:
+                  data = {}
+              status = int((root / f"{case}-xcode-exit.txt").read_text())
+              if case == "original":
+                  assert status == 0 and data.get("passedTests") == 1, data
+              log = (root / f"{case}-xcode.log").read_text(errors="replace")
+              print(json.dumps({"case": case, "xcode_exit": status,
+                                "original_products_absent": case == "relocated" and (root / "relocation.txt").is_file(), "summary_exit": int((root / f"{case}-summary-exit.txt").read_text()),
+                                "counts": {k: data[k] for k in ("passedTests", "failedTests", "skippedTests", "totalTestCount") if k in data},
+                                "first_xcode_error": next((line for line in log.splitlines() if "error:" in line.lower()), ""),
+                                "summary_stderr": (root / f"{case}-summary.stderr").read_text().splitlines()[:2]}))
+          PY
+      - name: Save relocated XCTest evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xctestrun-relocated-evidence
+          path: evidence/
+          retention-days: 3
+
