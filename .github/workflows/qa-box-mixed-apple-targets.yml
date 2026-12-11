@@ -1,0 +1,101 @@
+
+name: QA Dots Box mixed iOS and macOS targets
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  mixed-apple-targets:
+    if: github.head_ref == 'dots-qa-box-mixed-apple-targets' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare mixed Xcode target SDKs with local Box build preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project/Sources" "$tmp/home"
+          cat > "$tmp/project/project.yml" <<'YAML'
+          name: QAMixedApple
+          targets:
+            QAMobile:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.mixed.mobile
+            QADesktop:
+              type: application
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.mixed.desktop
+          schemes:
+            QAMobile:
+              build:
+                targets:
+                  QAMobile: all
+            QADesktop:
+              build:
+                targets:
+                  QADesktop: all
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/project/Sources/App.swift"
+          (cd "$tmp/project"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          for target in QAMobile QADesktop; do
+            xcodebuild -project "$tmp/project/QAMixedApple.xcodeproj" -target "$target" \
+              -configuration Debug -showBuildSettings -json > "$evidence/$target-xcode.json" 2> "$evidence/$target-xcode.stderr"
+          done
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          supported = {}
+          for target, expected in [("QAMobile", "iphoneos"), ("QADesktop", "macosx")]:
+              data = json.loads((out / f"{target}-xcode.json").read_text())
+              values = [x["buildSettings"]["SUPPORTED_PLATFORMS"] for x in data if x.get("target") == target]
+              assert any(expected in v.split() for v in values), (target, values)
+              supported[target] = values
+          cases = [("mobile-auto-platform", ["--scheme", "QAMobile"]),
+                   ("desktop-auto-platform", ["--scheme", "QADesktop"]),
+                   ("desktop-explicit-mac", ["--scheme", "QADesktop", "--mac-app"]),
+                   ("mobile-explicit-mac", ["--scheme", "QAMobile", "--mac-app"])]
+          for label, flags in cases:
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json", *flags],
+                                 cwd=tmp / "project", env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=20)
+              (out / f"{label}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{label}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              try:
+                  response = json.loads(p.stdout)
+              except ValueError:
+                  response = {}
+              plan = response.get("plan") or {}
+              print(json.dumps({"case": label, "xcode_platforms": supported, "input": flags,
+                                "exit": p.returncode, "ok": response.get("ok"), "apple_platform": plan.get("apple_platform"),
+                                "target": plan.get("target"), "warnings": plan.get("warnings"),
+                                "blocker": plan.get("blocker"), "error": response.get("error"), "stderr": p.stderr[:250]}))
+          PY
+      - name: Save mixed-target preview diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-mixed-apple-targets-diagnostics
+          path: evidence/
+          retention-days: 3
+
