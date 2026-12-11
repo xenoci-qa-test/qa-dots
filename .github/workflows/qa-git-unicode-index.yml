@@ -1,0 +1,57 @@
+
+name: QA Dots Git Unicode index versus disk names
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  git-unicode-index:
+    if: github.head_ref == 'dots-qa-git-unicode-index' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare core.precomposeUnicode in isolated repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/git-unicode-index.jsonl
+          import json
+          import subprocess
+          import tempfile
+          import unicodedata
+          from pathlib import Path
+
+          composed = unicodedata.normalize("NFC", "한글 결과.txt")
+          decomposed = unicodedata.normalize("NFD", composed)
+          assert composed != decomposed
+          for setting in ("true", "false"):
+              with tempfile.TemporaryDirectory(prefix="qa-git-unicode-", dir=".") as scratch:
+                  root = Path(scratch).resolve()
+                  def git(*args):
+                      return subprocess.run(["git", "-C", str(root), "-c", "core.excludesFile=/dev/null",
+                                             "-c", "core.precomposeUnicode=" + setting, *args],
+                                            capture_output=True, check=True, timeout=15).stdout
+                  git("init", "--quiet", "--template=")
+                  (root / decomposed).write_text("first synthetic payload", encoding="utf-8")
+                  git("add", "--", decomposed)
+                  disk = [p.name for p in root.iterdir() if p.is_file()]
+                  index = [x.decode() for x in git("ls-files", "-z").split(b"\0") if x]
+                  assert len(disk) == len(index) == 1
+                  assert unicodedata.normalize("NFC", index[0]) == composed
+                  assert (root / composed).samefile(root / decomposed)
+                  (root / composed).write_text("second synthetic payload", encoding="utf-8")
+                  dirty = [x.decode() for x in git("diff", "--name-only", "-z").split(b"\0") if x]
+                  print(json.dumps({"case": "precompose-" + setting, "disk_utf8": disk[0].encode().hex(),
+                                    "index_utf8": index[0].encode().hex(), "index_is_nfc": index[0] == composed,
+                                    "edit_detected": index[0] in dirty}, ensure_ascii=True))
+          PY
+      - name: Save Git path evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-git-unicode-index
+          path: evidence/
+          retention-days: 3
+
