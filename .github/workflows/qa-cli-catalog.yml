@@ -1,0 +1,60 @@
+
+name: QA Dots Xcode catalog and device help
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-catalog:
+    if: github.head_ref == 'dots-qa-cli-catalog' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test signed-out catalog and device help
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p catalog-evidence "$s"/{home,tmp,config,npm,project,cache}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          proxy_env=(PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp")
+          for key in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+            if value="$(printenv "$key")"; then proxy_env+=("$key=$value"); fi
+          done
+          env -i "${proxy_env[@]}" npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --cache "$s/cache" --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          proxy = {k: os.environ[k] for k in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy") if k in os.environ}
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          for label, args, deadline in [("xcodes", ["xcodes"], 20), ("xcodes-json", ["xcodes", "--json"], 20), ("devices-help", ["devices", "--help"], 10), ("doctor-proxy-json", ["doctor", "--json"], 45)]:
+              try:
+                  p = subprocess.run(["node", str(cli), *args], env={**clean, **proxy}, cwd=s/"project", capture_output=True, timeout=deadline)
+                  rc, stdout, stderr = p.returncode, p.stdout, p.stderr
+              except subprocess.TimeoutExpired as ex:
+                  rc, stdout, stderr = 124, ex.stdout or b"", ex.stderr or b""
+              def scrub(buf):
+                  text = buf[:16000].decode("utf-8", "replace").replace(str(s), "<qa-tmp>")
+                  for val in sorted(set(proxy.values()), key=len, reverse=True):
+                      if val: text = text.replace(val, "<proxy-config>")
+                  return re.sub(r"(https?://)[^/\s]+@", r"\1<redacted>@", text)
+              stdout, stderr = scrub(stdout), scrub(stderr)
+              pathlib.Path("catalog-evidence", label + ".txt").write_text("exit: " + str(rc) + "\nstdout:\n" + stdout + "\nstderr:\n" + stderr)
+              try:
+                  body = json.loads(stdout)
+                  json_type = type(body).__name__
+              except ValueError:
+                  json_type = None
+              evidence = stdout + "\n" + stderr
+              print(json.dumps({"case": label, "exit": rc, "stdout_json_type": json_type, "mentions_signin": bool(re.search(r"sign.in|unauthorized", evidence, re.I)), "mentions_billing": bool(re.search(r"bill|credit", evidence, re.I)), "partial_output": rc == 124 and bool(evidence.strip())}))
+          PY
+      - name: Publish catalog evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-cli-catalog
+          path: catalog-evidence/
+          retention-days: 3
+
