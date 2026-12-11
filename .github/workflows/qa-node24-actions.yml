@@ -1,0 +1,48 @@
+
+name: QA Dots native Node 24 Actions compatibility
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  node24-actions:
+    if: github.head_ref == 'dots-qa-node24-actions' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Verify checkout and prepare synthetic artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -p "$RUNNER_TEMP/node24-qa-source"
+          printf 'XenoBox QA: Node 24 artifact round trip\n테스트\n' > "$RUNNER_TEMP/node24-qa-source/payload.txt"
+          shasum -a 256 "$RUNNER_TEMP/node24-qa-source/payload.txt"
+      - name: Upload using Node 24 action
+        id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: node24-roundtrip
+          path: ${{ runner.temp }}/node24-qa-source/payload.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: Download using Node 24 action
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: node24-roundtrip
+          path: ${{ runner.temp }}/node24-qa-downloaded
+      - name: Compare original and download
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          cmp "$RUNNER_TEMP/node24-qa-source/payload.txt" "$RUNNER_TEMP/node24-qa-downloaded/payload.txt"
+          shasum -a 256 "$RUNNER_TEMP/node24-qa-downloaded/payload.txt"
+          printf 'Node 24 actions round-trip verified, artifact id=%s\n' "$ARTIFACT_ID"
+
