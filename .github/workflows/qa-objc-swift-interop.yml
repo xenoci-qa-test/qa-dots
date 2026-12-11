@@ -1,0 +1,52 @@
+
+name: QA Dots Objective-C and Swift interop
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  objc-swift:
+    if: github.head_ref == 'dots-qa-objc-swift-interop' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compile and run a mixed Objective-C and Swift fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          tmp="$(mktemp -d)"
+          cat > "$tmp/QAInterop.h" <<'OBJC'
+          #import <Foundation/Foundation.h>
+          NS_ASSUME_NONNULL_BEGIN
+          NSString *QAPrefix(NSString *value);
+          NS_ASSUME_NONNULL_END
+          OBJC
+          cat > "$tmp/QAInterop.m" <<'OBJC'
+          #import "QAInterop.h"
+          NSString *QAPrefix(NSString *value) {
+              return [@"ObjC → Swift: " stringByAppendingString:value];
+          }
+          OBJC
+          cat > "$tmp/main.swift" <<'SWIFT'
+          import Foundation
+          let result = QAPrefix("한글 ✅")
+          precondition(result == "ObjC → Swift: 한글 ✅", "Bridge changed the UTF-8 content")
+          print(result)
+          SWIFT
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          xcrun --sdk macosx clang -isysroot "$sdk" -fobjc-arc \
+            -c "$tmp/QAInterop.m" -o "$tmp/QAInterop.o" 2>&1 | tee evidence/objc-build.log
+          xcrun --sdk macosx swiftc -sdk "$sdk" -import-objc-header "$tmp/QAInterop.h" \
+            "$tmp/main.swift" "$tmp/QAInterop.o" -o "$tmp/qa-interop" 2>&1 | tee evidence/swift-build.log
+          "$tmp/qa-interop" | tee evidence/run.log
+          grep -Fxq 'ObjC → Swift: 한글 ✅' evidence/run.log
+      - name: Save compiler logs and bridge output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: objc-swift-interop
+          path: evidence/
+          retention-days: 3
+
