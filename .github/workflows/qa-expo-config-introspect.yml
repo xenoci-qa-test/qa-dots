@@ -1,0 +1,69 @@
+
+name: QA Dots Expo SDK 54 offline configuration introspection
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expo-introspect:
+    if: github.head_ref == 'dots-qa-expo-config-introspect' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - name: Evaluate Expo config plugins without generating native files
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          cd "$tmp/project"
+          cat > package.json <<'JSON'
+          {"name":"qa-expo-introspect","version":"1.0.0","private":true,"main":"expo/AppEntry",
+           "dependencies":{"expo":"54.0.38","expo-splash-screen":"31.0.13","react":"19.1.0","react-native":"0.81.5"}}
+          JSON
+          printf 'import React from "react";\nexport default function App() { return null; }\n' > App.js
+          npm install --no-audit --no-fund --ignore-scripts --fetch-retries=0 \
+            --fetch-timeout=30000 > "$evidence/npm.log" 2>&1
+          for variant in base configured; do
+            python3 - "$variant" <<'PY'
+          import json, pathlib, sys
+          app = {"name": "QA Expo", "slug": "qa-expo", "version": "1.2.0",
+               "ios": {"bundleIdentifier": "dev.xenobox.qa.expoconfig", "buildNumber": "42"}}
+          if sys.argv[1] == "configured":
+              app["ios"]["privacyManifests"] = {"NSPrivacyTracking": False,
+                  "NSPrivacyCollectedDataTypes": [], "NSPrivacyAccessedAPITypes": []}
+              app["plugins"] = [["expo-splash-screen", {"backgroundColor": "#234567"}]]
+          pathlib.Path("app.json").write_text(json.dumps({"expo": app}))
+          PY
+            status=0
+            env -i PATH="$PATH" HOME="$tmp/home" CI=1 EXPO_OFFLINE=1 EXPO_NO_TELEMETRY=1 \
+              "$tmp/project/node_modules/.bin/expo" config --type introspect --json \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s\n' "$variant" "$status"
+            if [[ "$status" -ne 0 ]]; then sed -n '1,20p' "$evidence/$variant.stderr"; fi
+            test "$status" -eq 0
+            test ! -e ios
+            python3 - "$variant" "$evidence/$variant.json" <<'PY' | tee -a "$evidence/config-comparison.jsonl"
+          import json, sys
+          with open(sys.argv[2]) as f:
+              config = json.load(f)
+          internal = config.get("_internal", {})
+          ios_mods = internal.get("modResults", {}).get("ios", {})
+          info = ios_mods.get("infoPlist", {})
+          print(json.dumps({"case": sys.argv[1], "sdk": config.get("sdkVersion"),
+               "configured_privacy": config.get("ios", {}).get("privacyManifests"),
+               "ios_mods": sorted(ios_mods), "launch_storyboard": info.get("UILaunchStoryboardName"),
+               "plugin_history": sorted(internal.get("pluginHistory", {})),
+               "generated_ios_directory": False}))
+          PY
+          done
+      - name: Save evaluated Expo configuration
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: expo-config-introspection
+          path: evidence/
+          retention-days: 3
+
