@@ -1,0 +1,110 @@
+
+name: QA Dots iOS simulator launch metadata comparison
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  launch-layout:
+    if: github.head_ref == 'dots-qa-simulator-launch-layout' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Compare launch screen metadata and measured viewport on one synthetic simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence"
+          xcrun simctl list runtimes -j > "$evidence/runtimes.json"
+          runtime="$(python3 - "$evidence/runtimes.json" <<'PY'
+          import json, re, sys
+          with open(sys.argv[1]) as f:
+              items = json.load(f)["runtimes"]
+          items = [x for x in items if x.get("isAvailable") and x["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")]
+          print(max(items, key=lambda x: tuple(map(int, re.findall(r"\d+", x["version"]))))["identifier"])
+          PY
+          )"
+          udid="$(xcrun simctl create "Xeno QA Launch Layout" com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")"
+          trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true; xcrun simctl delete "$udid" >/dev/null 2>&1 || true' EXIT
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b 2>&1 | tee "$evidence/boot.log"
+          for variant in generated missing-storyboard; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources"
+            cat > "$work/project.yml" <<'YAML'
+          name: QALaunchLayout
+          targets:
+            QALaunchLayout:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.launchlayout
+                  TARGETED_DEVICE_FAMILY: 1
+          YAML
+            if [[ "$variant" == generated ]]; then
+              printf '        INFOPLIST_KEY_UILaunchScreen_Generation: YES\n' >> "$work/project.yml"
+            else
+              printf '        INFOPLIST_KEY_UILaunchStoryboardName: AbsentLaunchFixture\n' >> "$work/project.yml"
+            fi
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          import Foundation
+          @main struct QALaunchLayout: App {
+              var body: some Scene {
+                  WindowGroup {
+                      GeometryReader { proxy in
+                          ZStack {
+                              Color.blue.ignoresSafeArea()
+                              Text("QA Launch Layout").foregroundStyle(.white)
+                          }.onAppear {
+                              let payload = ["width": Double(proxy.size.width), "height": Double(proxy.size.height),
+                                  "topSafeArea": Double(proxy.safeAreaInsets.top),
+                                  "bottomSafeArea": Double(proxy.safeAreaInsets.bottom)]
+                              if let data = try? JSONSerialization.data(withJSONObject: payload) {
+                                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("qa-layout.json")
+                                  try? data.write(to: url, options: .atomic)
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          SWIFT
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            xcodebuild -quiet -project "$work/QALaunchLayout.xcodeproj" -target QALaunchLayout \
+              -configuration Debug -sdk iphonesimulator "OBJROOT=$tmp/$variant-obj" \
+              "CONFIGURATION_BUILD_DIR=$tmp/$variant-products" CODE_SIGNING_ALLOWED=NO build \
+              > "$evidence/$variant-build.log" 2>&1
+            bundle="$tmp/$variant-products/QALaunchLayout.app"
+            xcrun simctl install "$udid" "$bundle"
+            xcrun simctl launch "$udid" dev.xenobox.qa.launchlayout | tee "$evidence/$variant-launch.log"
+            data="$(xcrun simctl get_app_container "$udid" dev.xenobox.qa.launchlayout data)"
+            for n in $(seq 1 30); do
+              [[ -s "$data/tmp/qa-layout.json" ]] && break
+              sleep 1
+            done
+            cp "$data/tmp/qa-layout.json" "$evidence/$variant-layout.json"
+            xcrun simctl io "$udid" screenshot "$evidence/$variant.png" 2>&1 | tee "$evidence/$variant-screenshot.log"
+            xcrun simctl uninstall "$udid" dev.xenobox.qa.launchlayout
+          done
+          python3 - "$evidence" <<'PY' | tee "$evidence/layout-comparison.json"
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          result = {v: json.loads((root / f"{v}-layout.json").read_bytes()) for v in ("generated", "missing-storyboard")}
+          print(json.dumps(result, indent=2))
+          PY
+      - name: Save fixture screenshots and measured viewport
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-simulator-launch-layout
+          path: evidence/
+          retention-days: 3
+
