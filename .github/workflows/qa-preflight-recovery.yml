@@ -1,0 +1,55 @@
+
+name: QA Dots Box preflight recovery messages
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    if: github.head_ref == 'dots-qa-preflight-recovery' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare missing, empty, and malformed configuration paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty" "$tmp/bad-config" "$tmp/cwd"
+          printf '[broken\n' > "$tmp/bad-config/.box.toml"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.json"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          rows = {}
+          for name in ("missing", "empty", "bad-config"):
+              try:
+                  p = subprocess.run(
+                      [str(tmp / "cli/node_modules/.bin/box"), "preflight", "--path", str(tmp / name), "--json"],
+                      env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                           "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"},
+                      cwd=tmp / "cwd", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  rows[name] = {"timeout": True}
+                  continue
+              (evidence / f"{name}.stdout").write_text(p.stdout)
+              (evidence / f"{name}.stderr").write_text(p.stderr)
+              try:
+                  parsed = json.loads(p.stdout)
+              except ValueError:
+                  parsed = None
+              rows[name] = {"exit": p.returncode, "json": parsed,
+                            "stderr": p.stderr[:450]}
+          print(json.dumps(rows, ensure_ascii=False, indent=2))
+          PY
+      - name: Save local preflight diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-recovery-messages
+          path: evidence/
+          retention-days: 3
+
