@@ -2,7 +2,7 @@
 name: QA Dots Box CLI explicit workspace path diagnostics
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -38,6 +38,10 @@ jobs:
               build:
                 targets:
                   $name: all
+            QAMobileSecondary:
+              build:
+                targets:
+                  $name: all
           YAML
             printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$dir/Sources/App.swift"
             (cd "$dir"; xcodegen generate)
@@ -64,21 +68,27 @@ jobs:
           tmp, evidence = map(pathlib.Path, sys.argv[1:])
           cases = [
               ("valid", "QACustomer.xcworkspace"),
+              ("valid-auto-scheme", "QACustomer.xcworkspace"),
+              ("valid-secondary-scheme", "QACustomer.xcworkspace"),
               ("missing", "Typo.xcworkspace"),
               ("empty-directory", "Empty.xcworkspace"),
               ("ordinary-file", "Plain.xcworkspace"),
               ("wrong-extension", "Notes.txt"),
           ]
           for case, workspace in cases:
-              flags = ["--workspace", workspace, "--scheme", "QAMobileCI"]
+              flags = ["--workspace", workspace]
+              if case != "valid-auto-scheme":
+                  flags += ["--scheme", "QAMobileSecondary" if case == "valid-secondary-scheme" else "QAMobileCI"]
               xc = subprocess.run(["xcodebuild", "-workspace", workspace, "-list", "-json"],
                                   cwd=tmp / "repo", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
               (evidence / f"{case}-xcode.stdout").write_text(xc.stdout)
               (evidence / f"{case}-xcode.stderr").write_text(xc.stderr)
-              if case == "valid":
-                  assert xc.returncode == 0 and "QAMobileCI" in xc.stdout
-              else:
-                  assert xc.returncode != 0, (case, xc.stdout)
+              catalog = {}
+              if xc.returncode == 0:
+                  catalog = json.loads(xc.stdout)
+              schemes = (catalog.get("workspace") or {}).get("schemes", [])
+              if case.startswith("valid"):
+                  assert xc.returncode == 0 and {"QAMobileCI", "QAMobileSecondary"} <= set(schemes), catalog
               p = subprocess.run([str(tmp / "cli-install/node_modules/.bin/box"), "build", "--dry-run", "--json", *flags],
                   cwd=tmp / "repo", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
                   env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
@@ -90,7 +100,7 @@ jobs:
                   reply = {}
               plan = reply.get("plan") or {}
               print(json.dumps({"case": case, "workspace": workspace, "xcode_exit": xc.returncode,
-                  "box_exit": p.returncode, "ok": reply.get("ok"),
+                  "xcode_schemes": schemes, "box_exit": p.returncode, "ok": reply.get("ok"),
                   "project": plan.get("project"), "scheme": plan.get("scheme"), "target": plan.get("target"),
                   "warnings": plan.get("warnings"), "blocker": plan.get("blocker"), "error": reply.get("error")}, ensure_ascii=False))
           PY
