@@ -1,0 +1,103 @@
+
+name: QA Dots Flutter unrelated Xcode project scope
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  flutter-podfile:
+    if: github.head_ref == 'dots-qa-flutter-sibling-target' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare Flutter Runner and an unrelated nested Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          helper="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/base/ios/Sources"
+          printf '%s\n' 'name: qa_flutter' 'dependencies:' '  flutter:' '    sdk: flutter' > "$tmp/base/pubspec.yaml"
+          cat > "$tmp/base/ios/project.yml" <<'YAML'
+          name: Runner
+          targets:
+            Runner:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.flutterfixture
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/base/ios/Sources/App.swift"
+          (cd "$tmp/base/ios"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          pod --version | tee "$evidence/cocoapods-version.txt"
+          for variant in runner-only unrelated-example; do
+            work="$tmp/$variant"
+            ditto "$tmp/base" "$work"
+            {
+              printf "%s\n" "platform :ios, '18.0'" "target 'Runner' do" "end"
+            } > "$work/ios/Podfile"
+            (cd "$work/ios"; COCOAPODS_DISABLE_STATS=true pod ipc podfile-json Podfile) \
+              > "$evidence/$variant-cocoapods.json" 2> "$evidence/$variant-cocoapods.stderr"
+            if [[ "$variant" == unrelated-example ]]; then
+              example="$work/ios/examples"
+              mkdir -p "$example/Sources"
+              cp "$work/ios/Sources/App.swift" "$example/Sources/App.swift"
+              sed -e 's/Runner/Example/g' -e "s/'18.0'/'20.0'/g" "$work/ios/project.yml" > "$example/project.yml"
+              (cd "$example"; xcodegen generate) > "$evidence/example-generate.log" 2>&1
+              (cd "$example"; xcodebuild -project Example.xcodeproj -target Example -configuration Release -sdk iphonesimulator -showBuildSettings -json) > "$evidence/example-xcode.json" 2> "$evidence/example-xcode.stderr"
+            fi
+            (cd "$work/ios"; xcodebuild -project Runner.xcodeproj -target Runner -configuration Release -sdk iphonesimulator -showBuildSettings -json) > "$evidence/$variant-xcode.json" 2> "$evidence/$variant-xcode.stderr"
+            status=0
+            python3 "$helper" "$work" --json > "$evidence/$variant-helper.json" \
+              2> "$evidence/$variant-helper.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant-cocoapods.json" "$evidence/$variant-helper.json" "$evidence/$variant-xcode.json" "$evidence/example-xcode.json" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              pods = json.load(f)
+          with open(sys.argv[4]) as f:
+              helper = json.load(f)
+          def deployment(path, target):
+              with open(path) as f:
+                  return [x["buildSettings"]["IPHONEOS_DEPLOYMENT_TARGET"]
+                          for x in json.load(f) if x.get("target") == target]
+          runner = deployment(sys.argv[5], "Runner")
+          assert runner == ["18.0"], runner
+          example = deployment(sys.argv[6], "Example") if sys.argv[1] == "unrelated-example" else []
+          if sys.argv[1] == "unrelated-example":
+              assert example == ["20.0"], example
+          def ios_platforms(value):
+              if isinstance(value, dict):
+                  for k, v in value.items():
+                      if k == "ios" and isinstance(v, str):
+                          yield v
+                      yield from ios_platforms(v)
+              elif isinstance(value, list):
+                  for item in value:
+                      yield from ios_platforms(item)
+          pod_versions = sorted(set(ios_platforms(pods)))
+          assert pod_versions == ["18.0"], pod_versions
+          print(json.dumps({"runner_xcode_ios": runner, "example_xcode_ios": example, "case": sys.argv[1], "helper_exit": int(sys.argv[2]),
+             "cocoapods_ios": pod_versions,
+             "findings": [x for x in helper.get("findings", []) if x.get("check") == "flutter_deployment_target"]}))
+          PY
+          done
+      - name: Save comparison and synthetic Podfile diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: flutter-sibling-target-diagnostics
+          path: evidence/
+          retention-days: 3
+
