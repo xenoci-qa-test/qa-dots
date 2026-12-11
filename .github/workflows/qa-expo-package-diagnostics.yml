@@ -1,0 +1,70 @@
+
+name: QA Dots Expo package diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expo-package-diagnostics:
+    if: github.head_ref == 'dots-qa-expo-package-diagnostics' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare offline manifest parsing and diagnosis
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - "$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py" <<'PY' | tee evidence/comparison.jsonl
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          cases = {
+              "valid": '{"name":"qa-expo","dependencies":{"expo":"54.0.38"}}',
+              "trailing-comma": '{"name":"qa-expo","dependencies":{"expo":"54.0.38"},}',
+              "null-dev-dependencies": '{"name":"qa-expo","dependencies":{"expo":"54.0.38"},"devDependencies":null}',
+          }
+          evidence = pathlib.Path("evidence").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = {**os.environ, "npm_config_cache": str(pathlib.Path(tmp, "cache")),
+                     "npm_config_offline": "true", "npm_config_update_notifier": "false"}
+              for label, manifest in cases.items():
+                  root = pathlib.Path(tmp, label)
+                  root.mkdir()
+                  (root / "package.json").write_text(manifest, encoding="utf-8")
+                  (root / "app.json").write_text('{"expo":{"name":"QA","slug":"qa-expo","ios":{"bundleIdentifier":"dev.xenobox.qa.expo"}}}', encoding="utf-8")
+                  node = subprocess.run(["npm", "pkg", "get", "dependencies.expo"], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=25)
+                  helper = subprocess.run([sys.executable, sys.argv[1], str(root), "--json"],
+                                          capture_output=True, text=True, timeout=15)
+                  for kind, result in [("npm", node), ("helper", helper)]:
+                      (evidence / f"{label}-{kind}.stdout").write_text(result.stdout, encoding="utf-8")
+                      (evidence / f"{label}-{kind}.stderr").write_text(result.stderr, encoding="utf-8")
+                  parsed = json.loads(helper.stdout) if helper.stdout.strip() else {}
+                  if label == "valid":
+                      assert node.returncode == 0 and parsed["stack"] == "expo"
+                  if label == "trailing-comma":
+                      assert node.returncode != 0
+                  print(json.dumps({"case": label, "npm_exit": node.returncode, "helper_exit": helper.returncode,
+                                    "stack": parsed.get("stack"), "findings": parsed.get("findings"),
+                                    "helper_error": helper.stderr.splitlines()[-1:] }))
+          PY
+      - name: Save local-only diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: expo-package-diagnostics
+          path: evidence/
+          retention-days: 3
+
