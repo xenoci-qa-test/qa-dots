@@ -1,0 +1,71 @@
+
+name: QA Dots Catalyst conditional bundle IDs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  catalyst-ids:
+    if: github.head_ref == 'dots-qa-catalyst-bundle-ids' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify the bundle identifier for each SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QABundleID
+          targets:
+            QABundleID:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SUPPORTS_MACCATALYST: YES
+                  TARGETED_DEVICE_FAMILY: "1,2"
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.bundlefixture
+                  "PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*]": dev.xenobox.qa.bundlefixture.mac
+          schemes:
+            QABundleID:
+              build:
+                targets:
+                  QABundleID: all
+          YAML
+          cat > "$tmp/Sources/QABundleIDApp.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QABundleIDApp: App {
+              var body: some Scene { WindowGroup { Text("QA bundle ID") } }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          build() {
+            local label="$1" destination="$2"
+            xcodebuild -quiet -project QABundleID.xcodeproj -scheme QABundleID \
+              -configuration Release -destination "$destination" \
+              -derivedDataPath "$tmp/$label-derived" "CONFIGURATION_BUILD_DIR=$tmp/$label-products" \
+              CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/$label-build.log"
+          }
+          build ios 'generic/platform=iOS'
+          build catalyst 'generic/platform=macOS,variant=Mac Catalyst'
+          ios="$(plutil -extract CFBundleIdentifier raw -o - "$tmp/ios-products/QABundleID.app/Info.plist")"
+          catalyst="$(plutil -extract CFBundleIdentifier raw -o - "$tmp/catalyst-products/QABundleID.app/Contents/Info.plist")"
+          printf 'ios=%s\ncatalyst=%s\n' "$ios" "$catalyst" | tee "$evidence/bundle-ids.txt"
+          test "$ios" = dev.xenobox.qa.bundlefixture
+          test "$catalyst" = dev.xenobox.qa.bundlefixture.mac
+      - name: Save both bundle IDs and build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: catalyst-conditional-bundle-ids
+          path: evidence/
+          retention-days: 3
+
