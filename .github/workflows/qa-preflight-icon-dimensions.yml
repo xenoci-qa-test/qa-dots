@@ -1,0 +1,86 @@
+
+name: QA Dots Box preflight iOS app icon dimensions
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  icon-preflight:
+    if: github.head_ref == 'dots-qa-preflight-icon-dimensions' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare full-size, tiny, and missing app icon PNGs
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          for variant in full tiny missing; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources/Assets.xcassets/AppIcon.appiconset"
+            cat > "$work/project.yml" <<'YAML'
+          name: QAIcon
+          targets:
+            QAIcon:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.iconfixture
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+          YAML
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAApp: App {
+              var body: some Scene { WindowGroup { Text("QA") } }
+          }
+          SWIFT
+            python3 - "$work/Sources/Assets.xcassets/AppIcon.appiconset" "$variant" <<'PY'
+          import json, pathlib, struct, sys, zlib
+          root = pathlib.Path(sys.argv[1])
+          case = sys.argv[2]
+          (root.parent / "Contents.json").write_text(json.dumps({"info": {"author": "xcode", "version": 1}}))
+          (root / "Contents.json").write_text(json.dumps({"images": [{"filename": "Icon.png",
+              "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+              "info": {"author": "xcode", "version": 1}}))
+          if case != "missing":
+              size = 1024 if case == "full" else 1
+              def chunk(kind, data):
+                  return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+              header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+              pixels = (b"\x00" + b"\x20\x6a\xab" * size) * size
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+              (root / "Icon.png").write_bytes(png)
+          PY
+            if [[ -f "$work/Sources/Assets.xcassets/AppIcon.appiconset/Icon.png" ]]; then
+              sips -g pixelWidth -g pixelHeight "$work/Sources/Assets.xcassets/AppIcon.appiconset/Icon.png" | tee "$evidence/$variant-dimensions.txt"
+            fi
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            status=0
+            (cd "$tmp/empty"; env -i PATH="$PATH" HOME="$tmp/home" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/cli/node_modules/.bin/box" preflight --path "$work" --json) \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant.json" <<'PY' | tee -a "$evidence/icon-comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              result = json.load(f)
+          print(json.dumps({"case": sys.argv[1], "exit": int(sys.argv[2]),
+              "icon_findings": [x for x in result.get("findings", []) if "icon" in x.get("rule", "").lower()]}))
+          PY
+          done
+      - name: Save dimension proof and reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-app-icon-dimensions
+          path: evidence/
+          retention-days: 3
+
