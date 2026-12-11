@@ -1,0 +1,61 @@
+
+name: QA Dots iOS XCFramework device and simulator
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcframework:
+    if: github.head_ref == 'dots-qa-ios-xcframework' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build and validate two iOS library variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          fixture="$(mktemp -d)"
+          mkdir -p "$fixture/headers" "$fixture/iphoneos" "$fixture/iphonesimulator"
+          printf 'int qa_add(int a, int b);\n' > "$fixture/headers/QAAdd.h"
+          printf '#include "QAAdd.h"\nint qa_add(int a, int b) { return a + b; }\n' > "$fixture/add.c"
+          build_variant() {
+            local sdk="$1" target="$2"
+            xcrun --sdk "$sdk" clang -target "$target" \
+              -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
+              -I "$fixture/headers" -c "$fixture/add.c" -o "$fixture/$sdk/QAAdd.o"
+            xcrun libtool -static -o "$fixture/$sdk/libQAAdd.a" "$fixture/$sdk/QAAdd.o"
+            xcrun vtool -show-build "$fixture/$sdk/QAAdd.o" | tee "evidence/$sdk.txt"
+          }
+          build_variant iphoneos arm64-apple-ios17.0
+          build_variant iphonesimulator arm64-apple-ios17.0-simulator
+          grep -Eq 'platform[[:space:]]+IOS$' evidence/iphoneos.txt
+          grep -Eq 'platform[[:space:]]+IOSSIMULATOR$' evidence/iphonesimulator.txt
+          xcodebuild -create-xcframework \
+            -library "$fixture/iphoneos/libQAAdd.a" -headers "$fixture/headers" \
+            -library "$fixture/iphonesimulator/libQAAdd.a" -headers "$fixture/headers" \
+            -output "$fixture/QAAdd.xcframework" | tee evidence/package.log
+          cp "$fixture/QAAdd.xcframework/Info.plist" evidence/Info.plist
+          python3 - "$fixture/QAAdd.xcframework" <<'PY' | tee evidence/variants.json
+          import json, plistlib, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          entries = plistlib.loads((root / "Info.plist").read_bytes())["AvailableLibraries"]
+          assert len(entries) == 2
+          assert {(x["SupportedPlatform"], x.get("SupportedPlatformVariant")) for x in entries} == {("ios", None), ("ios", "simulator")}
+          for item in entries:
+              assert item["SupportedArchitectures"] == ["arm64"]
+              variant = root / item["LibraryIdentifier"]
+              assert (variant / item["LibraryPath"]).is_file()
+              assert (variant / item["HeadersPath"] / "QAAdd.h").is_file()
+          print(json.dumps(entries, indent=2))
+          PY
+      - name: Save metadata and logs only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-xcframework-variants
+          path: evidence/
+          retention-days: 3
+
