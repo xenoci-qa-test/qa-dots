@@ -1,0 +1,78 @@
+
+name: QA Dots SwiftPM lockfile reproducibility
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  lockfile:
+    if: github.head_ref == 'dots-qa-swiftpm-lockfile' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Confirm the pinned version and fail when the lockfile is absent
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          dep="$tmp/LocalDep"
+          app="$tmp/Consumer"
+          mkdir -p "$dep/Sources/LocalDep" "$app/Sources/Consumer"
+          git init -q "$dep"
+          commit() {
+            git -C "$dep" add .
+            git -C "$dep" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm "$1"
+            git -C "$dep" -c tag.gpgsign=false tag "$1"
+          }
+          cat > "$dep/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "LocalDep",
+              products: [.library(name: "LocalDep", targets: ["LocalDep"])],
+              targets: [.target(name: "LocalDep")])
+          SWIFT
+          printf 'public let fixtureValue = 100\n' > "$dep/Sources/LocalDep/Value.swift"
+          commit 1.0.0
+          cat > "$app/Package.swift" <<SWIFT
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "Consumer",
+              dependencies: [.package(url: "file://$dep", from: "1.0.0")],
+              targets: [.executableTarget(name: "Consumer",
+                  dependencies: [.product(name: "LocalDep", package: "LocalDep")])])
+          SWIFT
+          printf 'import LocalDep\nprint(fixtureValue)\n' > "$app/Sources/Consumer/main.swift"
+          cd "$app"
+          swift package resolve 2>&1 | tee "$evidence/resolve.log"
+          cp Package.resolved "$evidence/initial.resolved"
+          printf 'public let fixtureValue = 110\n' > "$dep/Sources/LocalDep/Value.swift"
+          commit 1.1.0
+          swift build --force-resolved-versions 2>&1 | tee "$evidence/locked-build.log"
+          cp Package.resolved "$evidence/locked.resolved"
+          rm Package.resolved
+          missing_exit=0
+          swift build --force-resolved-versions --scratch-path "$tmp/missing" > "$evidence/missing-lock.log" 2>&1 || missing_exit=$?
+          cat "$evidence/missing-lock.log"
+          test "$missing_exit" -ne 0
+          swift package update 2>&1 | tee "$evidence/update.log"
+          cp Package.resolved "$evidence/updated.resolved"
+          python3 - "$evidence" "$missing_exit" <<'PY' | tee "$evidence/summary.json"
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          versions = {case: json.loads((root / f"{case}.resolved").read_text())["pins"][0]["state"]["version"]
+                      for case in ("initial", "locked", "updated")}
+          print(json.dumps(dict(versions, missing_lock_exit=int(sys.argv[2]))))
+          assert versions == {"initial": "1.0.0", "locked": "1.0.0", "updated": "1.1.0"}
+          PY
+      - name: Save lockfile versions and diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: swiftpm-lockfile-reproducibility
+          path: evidence/
+          retention-days: 3
+
