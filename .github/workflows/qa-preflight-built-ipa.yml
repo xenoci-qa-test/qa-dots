@@ -1,0 +1,60 @@
+
+name: QA Dots Box preflight on an actual unsigned IPA
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.head_ref == 'dots-qa-preflight-built-ipa' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Build once and compare local preflight with and without a manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/empty" "$tmp/tree/Payload"
+          xcodebuild -quiet -project qa-fixture/qa-ios-release/QADotsRelease.xcodeproj \
+            -scheme QADotsRelease -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$tmp/Derived" "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/tree/Payload/QADotsRelease.app"
+          ditto "$tmp/products/QADotsRelease.app" "$app"
+          test -x "$app/QADotsRelease"
+          test ! -e "$app/PrivacyInfo.xcprivacy"
+          (cd "$tmp/tree"; zip -qry "$tmp/absent.ipa" Payload)
+          python3 - "$app/PrivacyInfo.xcprivacy" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "wb") as f:
+              plistlib.dump({"NSPrivacyTracking": False, "NSPrivacyCollectedDataTypes": [],
+                             "NSPrivacyAccessedAPITypes": []}, f)
+          PY
+          (cd "$tmp/tree"; zip -qry "$tmp/present.ipa" Payload)
+          npm install --prefix "$tmp/install" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          box="$tmp/install/node_modules/.bin/box"
+          cd "$tmp/empty"
+          "$box" --version | tee "$evidence/box-version.txt"
+          for variant in absent present; do
+            status=0
+            "$box" preflight --ipa "$tmp/$variant.ipa" --json > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s\n' "$variant" "$status" | tee -a "$evidence/exits.txt"
+            python3 -m json.tool "$evidence/$variant.json" > /dev/null
+          done
+      - name: Save local preflight outputs without IPA binaries
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-built-ipa
+          path: evidence/
+          retention-days: 3
+
