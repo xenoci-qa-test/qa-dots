@@ -1,0 +1,83 @@
+
+name: QA Dots Arabic right-to-left SwiftUI layout
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  rtl:
+    if: github.head_ref == 'dots-qa-ios-rtl' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 27ae562a93fdb72c6085ac9dfb2cf148b85ef24d
+          persist-credentials: false
+          path: qa-localization-base
+      - name: Build and compare English and Arabic layouts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p rtl-evidence
+          shots="$PWD/rtl-evidence"
+          cp -R qa-localization-base/qa-ios-release/. qa-rtl-diagnostic/
+          mv qa-rtl-diagnostic/RTLFixture.swift qa-rtl-diagnostic/QADotsReleaseApp.swift
+          cd qa-rtl-diagnostic
+          mkdir -p ar.lproj
+          printf '%s\n' '"qa.title" = "QA test screen";' > en.lproj/Localizable.strings
+          printf '%s\n' '"qa.title" = "صفحة اختبار";' > ar.lproj/Localizable.strings
+          python3 - <<'PY'
+          import pathlib
+          f = pathlib.Path("QADotsRelease.xcodeproj/project.pbxproj")
+          data = f.read_text()
+          data = data.replace("00000000000E, A1000000000000000000000F); name = Localizable.strings", "00000000000E, A1000000000000000000000F, A10000000000000000000015); name = Localizable.strings")
+          data = data.replace("    A10000000000000000000011 = {isa = PBXResources", '    A10000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ar; path = ar.lproj/Localizable.strings; sourceTree = "<group>"; };\n    A10000000000000000000011 = {isa = PBXResources')
+          data = data.replace("knownRegions = (en, ko, Base)", "knownRegions = (en, ko, ar, Base)")
+          if data.count("A10000000000000000000015") != 2:
+              raise SystemExit("Arabic resource reference was not added")
+          f.write_text(data)
+          PY
+          device="$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,xs in reversed(list(d.items())) if ".iOS-" in k for x in xs if x["name"]=="iPhone 17" and x.get("isAvailable")))')"
+          xcrun simctl bootstatus "$device" -b
+          derived="$RUNNER_TEMP/qa-rtl-derived"
+          xcodebuild -quiet -project QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Release -sdk iphonesimulator -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO build
+          app="$derived/Build/Products/Release-iphonesimulator/QADotsRelease.app"
+          test -s "$app/ar.lproj/Localizable.strings"
+          xcrun simctl install "$device" "$app"
+          container="$(xcrun simctl get_app_container "$device" dev.xenobox.qa.dots.release data)"
+          ready="$container/Documents/qa-rtl.txt"
+          for lang in en ar; do
+            case "$lang" in en) region=en_US;; ar) region=ar_SA;; esac
+            rm -f "$ready"
+            xcrun simctl launch --terminate-running-process "$device" dev.xenobox.qa.dots.release -AppleLanguages "($lang)" -AppleLocale "$region"
+            for attempt in $(seq 1 25); do
+              if [ -s "$ready" ]; then break; fi
+              sleep 1
+            done
+            test -s "$ready"
+            cp "$ready" "$shots/$lang.txt"
+            sleep 2
+            xcrun simctl io "$device" screenshot --display=1 "$shots/$lang.png"
+          done
+          python3 - "$shots" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          for lang, expected, marker in (("en", "ltr", "QA test screen"), ("ar", "rtl", "صفحة اختبار")):
+              d, red, blue, title = (p/(lang+".txt")).read_text().splitlines()
+              print(json.dumps({"language":lang, "direction":d, "red_x":float(red), "blue_x":float(blue), "title":title},ensure_ascii=False))
+              assert d == expected and title == marker
+              assert (float(red) < float(blue)) == (d == "ltr")
+          PY
+      - name: Save screenshots and layout coordinates
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-ios-rtl
+          path: rtl-evidence/
+          retention-days: 3
+
