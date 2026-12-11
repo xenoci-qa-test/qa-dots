@@ -2,7 +2,7 @@
 name: QA Dots ZIP roundtrip for Unicode paths and modes
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -46,17 +46,35 @@ jobs:
                   path.chmod(mode)
               subprocess.run(["ditto", "-c", "-k", "--keepParent", str(source), str(archive)], check=True, timeout=30)
               with zipfile.ZipFile(archive) as packed:
-                  in_zip = [f.filename for f in packed.infolist() if not f.is_dir()]
+                  entries = []
+                  for info in packed.infolist():
+                      if info.is_dir():
+                          continue
+                      utf8_flag = bool(info.flag_bits & 0x800)
+                      decoded = info.filename
+                      if not utf8_flag:
+                          # This fixture was generated from known UTF-8 names; recover those header bytes only here.
+                          decoded = info.filename.encode("cp437").decode("utf-8")
+                      entries.append((info.filename, decoded, utf8_flag))
+              portable = base / "portable.zip"
+              with zipfile.ZipFile(portable, "w") as packed:
+                  for label, name, data, mode in examples:
+                      packed.write(source / name, "bundle/" + name)
+              with zipfile.ZipFile(portable) as packed:
+                  portable_entries = [(info.filename, bool(info.flag_bits & 0x800)) for info in packed.infolist()]
               subprocess.run(["ditto", "-x", "-k", str(archive), str(target)], check=True, timeout=30)
               for label, name, data, mode in examples:
                   expected = "bundle/" + nfc(name)
                   matches = [p for p in target.rglob("*") if p.is_file() and nfc(p.relative_to(target).as_posix()) == expected]
-                  zip_names = [x for x in in_zip if nfc(x) == expected]
-                  assert len(matches) == len(zip_names) == 1, (label, in_zip, matches)
+                  zip_names = [entry for entry in entries if nfc(entry[1]) == expected]
+                  portable_flags = [flag for filename, flag in portable_entries if nfc(filename) == expected]
+                  assert len(matches) == len(zip_names) == 1 and portable_flags == [True], (label, entries, matches)
+                  default_name, decoded_name, utf8_flag = zip_names[0]
                   observed = matches[0]
                   payload = observed.read_bytes()
                   actual_mode = stat.S_IMODE(observed.stat().st_mode)
-                  print(json.dumps({"case": label, "zip_name_utf8": zip_names[0].encode().hex(),
+                  print(json.dumps({"case": label, "ditto_utf8_flag": utf8_flag, "default_read_matches": nfc(default_name) == expected,
+                                    "ditto_name_utf8": decoded_name.encode().hex(), "portable_utf8_flag": portable_flags[0],
                                     "restored_name_utf8": observed.relative_to(target).as_posix().encode().hex(),
                                     "sha256": hashlib.sha256(payload).hexdigest(), "content_same": payload == data,
                                     "expected_mode": oct(mode), "restored_mode": oct(actual_mode)}))
