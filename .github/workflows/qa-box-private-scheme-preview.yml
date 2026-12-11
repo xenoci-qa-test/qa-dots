@@ -1,0 +1,83 @@
+
+name: QA Dots Box local-only scheme preview
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  scheme-scope:
+    if: github.head_ref == 'dots-qa-box-private-scheme-preview' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare identical shared and user-only scheme files in Box preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          work="$tmp/shared"
+          mkdir -p "$evidence" "$work/Sources"
+          cat > "$work/project.yml" <<'YAML'
+          name: QASchemeScope
+          targets:
+            QAApp:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.schemescope
+          schemes:
+            QACustomCI:
+              build:
+                targets:
+                  QAApp: all
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$work/Sources/App.swift"
+          (cd "$work"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          scheme='QASchemeScope.xcodeproj/xcshareddata/xcschemes/QACustomCI.xcscheme'
+          test -s "$work/$scheme"
+          ditto "$work" "$tmp/user-only"
+          userdir="$tmp/user-only/QASchemeScope.xcodeproj/xcuserdata/qafixture.xcuserdatad/xcschemes"
+          mkdir -p "$userdir"
+          mv "$tmp/user-only/$scheme" "$userdir/QACustomCI.xcscheme"
+          cmp "$work/$scheme" "$userdir/QACustomCI.xcscheme"
+          rm "$work/project.yml" "$tmp/user-only/project.yml"
+          mkdir -p "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/scheme-comparison.jsonl"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          for folder in ("shared", "user-only"):
+              for mode, args in [("auto", []), ("named", ["--scheme", "QACustomCI"])]:
+                  p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json", *args],
+                      cwd=tmp / folder, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                      env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                           "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
+                  (evidence / f"{folder}-{mode}.stdout").write_text(p.stdout)
+                  (evidence / f"{folder}-{mode}.stderr").write_text(p.stderr)
+                  try:
+                      reply = json.loads(p.stdout)
+                  except ValueError:
+                      reply = {}
+                  plan = reply.get("plan") or {}
+                  print(json.dumps({"case": folder, "mode": mode, "exit": p.returncode, "ok": reply.get("ok"),
+                     "scheme_files_in_preview": [f for f in reply.get("files", []) if str(f).endswith(".xcscheme")],
+                     "scheme": plan.get("scheme"), "warnings": plan.get("warnings"),
+                     "blocker": plan.get("blocker"), "error": reply.get("error")}))
+          PY
+      - name: Save local scheme preview comparisons
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-local-only-scheme-preview
+          path: evidence/
+          retention-days: 3
+
+
+
