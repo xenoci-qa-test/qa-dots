@@ -1,0 +1,51 @@
+
+name: QA Dots registry-pinned and default CLI macOS help
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-legacy-mac-help' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read supported options on both published versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p legacy-evidence "$s"/{home,tmp,config,registry,latest,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          for label in registry latest; do
+            version=latest
+            if [ "$label" = registry ]; then version=0.1.68; fi
+            rc=0
+            npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/$label" "@xenoci/box@$version" || rc=$?
+            printf '%s\n' "$rc" > "$s/$label.install-exit"
+          done
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          for label in ("registry", "latest"):
+              pkg = s/label/"node_modules/@xenoci/box"
+              code = int((s/(label+".install-exit")).read_text())
+              print(json.dumps({"channel": label, "install_exit": code, "version": json.loads((pkg/"package.json").read_text())["version"] if code == 0 else None}))
+              if code != 0:
+                  continue
+              for command in ("build", "test", "screenshot"):
+                  p = subprocess.run(["node", str(pkg/"bin/box.js"), command, "--help"], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=15)
+                  out = (p.stdout + "\n" + p.stderr).replace(str(s), "<qa-tmp>")
+                  pathlib.Path("legacy-evidence", label+"-"+command+".txt").write_text(out)
+                  print(json.dumps({"channel": label, "help": command, "exit": p.returncode, "mac_build_flag": bool(re.search(r"--mac-app\b", out)), "mac_test_destination": "platform=macOS" in out, "mac_screenshot_flag": bool(re.search(r"(?m)^\s+--mac\s", out)), "android_is_listed": bool(re.search(r"(?:possible values|platform).*\bandroid\b", out, re.I))}))
+          PY
+      - name: Save version-specific help
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-legacy-mac-help
+          path: legacy-evidence/
+          retention-days: 3
+
