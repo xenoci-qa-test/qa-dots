@@ -1,0 +1,47 @@
+
+name: QA Dots documented iPhone destination
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-runner-doc-destination' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          persist-credentials: false
+          path: qa-fixture
+      - name: Compare documented and available simulator destinations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p destination-evidence
+          python3 - <<'PY'
+          import json, pathlib, subprocess, tempfile
+          project = pathlib.Path("qa-fixture/qa-ios-release/QADotsRelease.xcodeproj").resolve()
+          evidence = pathlib.Path("destination-evidence")
+          with tempfile.TemporaryDirectory() as tmp:
+              for label, phone in [("documented", "iPhone 16"), ("available-control", "iPhone 17")]:
+                  args = ["xcodebuild", "-quiet", "-project", str(project), "-scheme", "QADotsRelease", "-configuration", "Release", "-destination", "platform=iOS Simulator,name=" + phone, "-destination-timeout", "4", "-derivedDataPath", tmp + "/" + label, "CODE_SIGNING_ALLOWED=NO", "build"]
+                  try:
+                      p = subprocess.run(args, capture_output=True, text=True, timeout=60)
+                      code, log = p.returncode, p.stdout + "\n" + p.stderr
+                  except subprocess.TimeoutExpired as exc:
+                      code = 124
+                      log = (exc.stdout or b"").decode("utf-8", "replace") + "\n" + (exc.stderr or b"").decode("utf-8", "replace")
+                  (evidence/(label+".log")).write_text(log)
+                  summary = [l.strip() for l in log.splitlines() if "error:" in l.lower() or "unable to find a destination" in l.lower()][:8]
+                  print(json.dumps({"case": label, "destination": phone, "exit": code, "diagnostics": summary}))
+          PY
+      - name: Save destination diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-runner-doc-destination
+          path: destination-evidence/
+          retention-days: 3
+
