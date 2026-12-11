@@ -1,0 +1,26 @@
+
+name: QA Dots unsigned iOS Release
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  unsigned-release:
+    if: github.head_ref == 'dots-qa-ios-release' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile unsigned SwiftUI app for iPhone
+        working-directory: qa-ios-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -project QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/qa-release-derived" CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/qa-release-derived/Build/Products/Release-iphoneos/QADotsRelease.app"
+          test -x "$app/QADotsRelease"
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist"
+          file "$app/QADotsRelease"
+          xcrun vtool -show-build "$app/QADotsRelease"
+
