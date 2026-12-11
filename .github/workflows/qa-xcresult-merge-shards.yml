@@ -1,0 +1,111 @@
+
+name: QA Dots merge result bundles from split XCTest runs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-merge-shards:
+    if: github.head_ref == 'dots-qa-xcresult-merge-shards' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Build a test-only bundle, split runs, and merge results
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence/attachments"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              private func record(_ name: String, _ lifetime: XCTAttachment.Lifetime) {
+                  let attachment = XCTAttachment(data: Data(("qa-marker-" + name).utf8),
+                                                 uniformTypeIdentifier: "public.plain-text")
+                  attachment.name = name
+                  attachment.lifetime = lifetime
+                  add(attachment)
+              }
+              func testPassingLifetime() {
+                  record("pass-transient", .deleteOnSuccess)
+                  record("pass-permanent", .keepAlways)
+                  XCTAssertTrue(true)
+              }
+              func testFailingLifetime() {
+                  record("fail-transient", .deleteOnSuccess)
+                  record("fail-permanent", .keepAlways)
+                  XCTFail("intentional-failure-for-evidence")
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build-for-testing.log" 2>&1
+          for item in passing failing; do
+            method=testPassingLifetime
+            if [[ "$item" == failing ]]; then method=testFailingLifetime; fi
+            status=0
+            xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+              -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+              -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/$item.xcresult" \
+              "-only-testing:QAAttachmentTests/AttachmentTests/$method" CODE_SIGNING_ALLOWED=NO \
+              test-without-building > "$evidence/$item-xcode.log" 2>&1 || status=$?
+            printf '%s=%s\n' "$item" "$status" | tee -a "$evidence/outcome.txt"
+            if [[ "$item" == passing ]]; then test "$status" -eq 0; else test "$status" -eq 65; fi
+            xcrun xcresulttool get test-results summary --path "$tmp/$item.xcresult" > "$evidence/$item-summary.json"
+          done
+          xcrun xcresulttool merge "$tmp/passing.xcresult" "$tmp/failing.xcresult" \
+            --output-path "$tmp/Result.xcresult" > "$evidence/merge.log" 2>&1
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" \
+            --output-path "$evidence/attachments" | tee "$evidence/export.log"
+          python3 - "$evidence" <<'PY' | tee "$evidence/validation.txt"
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          result = json.loads((evidence / "test-summary.json").read_bytes())
+          assert result["failedTests"] == 1 and result["passedTests"] == 1, result
+          assert "intentional-failure-for-evidence" in json.dumps(result)
+          names = ["pass-transient", "pass-permanent", "fail-transient", "fail-permanent"]
+          payloads = {p.read_bytes() for p in (evidence / "attachments").rglob("*") if p.is_file()}
+          passing = json.loads((evidence / "passing-summary.json").read_bytes())
+          failing = json.loads((evidence / "failing-summary.json").read_bytes())
+          assert passing["passedTests"] == 1 and failing["failedTests"] == 1, (passing, failing)
+          print(json.dumps({"merged": True, "passed_tests": result["passedTests"], "failed_tests": result["failedTests"],
+                            "present": {name: ("qa-marker-" + name).encode() in payloads for name in names}}))
+          PY
+      - name: Save XCTest summary, attachment, and logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-merged-shards-evidence
+          path: evidence/
+          retention-days: 3
+
