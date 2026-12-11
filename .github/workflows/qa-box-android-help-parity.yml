@@ -1,0 +1,54 @@
+
+name: QA Dots Box Android help text parity
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  android-help-parity:
+    if: github.head_ref == 'dots-qa-box-android-help-parity' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read CLI help for two package versions without sign-in
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          for version in 0.2.13 0.2.14; do
+            npm install --prefix "$tmp/$version" --no-audit --no-fund --ignore-scripts \
+              --fetch-retries=0 --fetch-timeout=30000 "@xenoci/box@$version" > "$evidence/npm-$version.log" 2>&1
+          done
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          for version in ("0.2.13", "0.2.14"):
+              cli = str(tmp / version / "node_modules/.bin/box")
+              for category in ("root", "build", "test", "preflight", "devices"):
+                  argv = [cli, "--help"] if category == "root" else [cli, category, "--help"]
+                  p = subprocess.run(argv, cwd=tmp / "empty", env=env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=15)
+                  (out / f"{version}-{category}.stdout").write_text(p.stdout, encoding="utf-8")
+                  (out / f"{version}-{category}.stderr").write_text(p.stderr, encoding="utf-8")
+                  found = [line.strip() for line in (p.stdout + "\n" + p.stderr).splitlines()
+                           if re.search(r"android|google play|deprecated|no longer|not supported|discontinued", line, re.I)]
+                  print(json.dumps({"case": category, "version": version, "exit": p.returncode, "relevant_help": found},
+                                   ensure_ascii=False))
+          PY
+      - name: Save command help transcripts
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-android-help-parity-diagnostics
+          path: evidence/
+          retention-days: 3
+
