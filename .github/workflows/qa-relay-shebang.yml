@@ -1,0 +1,51 @@
+
+name: QA Dots file relay and executable script
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-relay-shebang' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare exact script bytes and direct execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p relay-evidence
+          python3 - <<'PY'
+          import json, pathlib, subprocess, tempfile
+          source = pathlib.Path("qa-relay-diagnostic/run-local.sh")
+          raw = source.read_bytes()
+          expected = b"#!/bin/sh\nprintf '%s\\n' 'qa-dot-shebang-ok'\n"
+          if raw.strip(b"\r\n") != expected.strip(b"\r\n"):
+              raise SystemExit("Unexpected fixture bytes; not running it")
+          leading = len(raw) - len(raw.lstrip(b"\n"))
+          with tempfile.TemporaryDirectory() as d:
+              d = pathlib.Path(d)
+              report = {"leading_lf": leading, "first_bytes_hex": raw[:5].hex()}
+              for name, content in (("as_committed", raw), ("remove_leading_lf", raw.lstrip(b"\n"))):
+                  wrapper = d / (name + ".sh")
+                  wrapper.write_bytes(content)
+                  wrapper.chmod(0o700)
+                  try:
+                      p = subprocess.run([str(wrapper)], capture_output=True, text=True, timeout=5)
+                      report[name] = {"exit": p.returncode, "marker": p.stdout.strip() == "qa-dot-shebang-ok"}
+                  except OSError as exc:
+                      report[name] = {"errno": exc.errno, "error": exc.strerror}
+              pathlib.Path("relay-evidence/report.json").write_text(json.dumps(report, indent=2))
+              print(json.dumps(report))
+          PY
+      - name: Publish exact execution comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-relay-shebang
+          path: relay-evidence/report.json
+          retention-days: 3
+
