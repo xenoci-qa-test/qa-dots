@@ -1,0 +1,36 @@
+
+name: QA Dots intentional Swift compile diagnostic
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expected-compile-failure:
+    if: github.head_ref == 'dots-qa-swift-compile-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-known-project
+          persist-credentials: false
+      - name: Compile the fixture with its deliberate type error
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p compile-evidence
+          cp -R qa-known-project/qa-ios-release/QADotsRelease.xcodeproj qa-compile-diagnostic/
+          xcodebuild -quiet -project qa-compile-diagnostic/QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/qa-compile-diagnostic" CODE_SIGNING_ALLOWED=NO build 2>&1 | tee compile-evidence/build.log
+      - name: Preserve the failed build log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-swift-compile-log
+          path: compile-evidence/build.log
+          retention-days: 3
+
