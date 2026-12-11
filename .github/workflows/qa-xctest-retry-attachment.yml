@@ -1,0 +1,104 @@
+
+name: QA Dots XCTest retry evidence attachments
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  test-retry-attachment:
+    if: github.head_ref == 'dots-qa-xctest-retry-attachment' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Retain and export evidence from both XCTest attempts
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence/attachments" "$evidence/only-failures" "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QARetry
+          targets:
+            QARetryTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QARetry:
+              build:
+                targets:
+                  QARetryTests: [test]
+              test:
+                targets:
+                  - QARetryTests
+          YAML
+          cat > "$tmp/Tests/RetryTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class RetryTests: XCTestCase {
+              private func attach(_ name: String) {
+                  let attachment = XCTAttachment(data: Data(("qa-marker-" + name).utf8),
+                                                 uniformTypeIdentifier: "public.plain-text")
+                  attachment.name = name
+                  attachment.lifetime = .keepAlways
+                  add(attachment)
+              }
+              func testPassesOnlyOnRetry() throws {
+                  let directory = try XCTUnwrap(ProcessInfo.processInfo.environment["QA_RETRY_DIR"])
+                  let record = URL(fileURLWithPath: directory).appendingPathComponent("attempts.txt")
+                  if FileManager.default.fileExists(atPath: record.path) {
+                      XCTAssertEqual(try String(contentsOf: record, encoding: .utf8), "initial failure\n")
+                      try Data("initial failure\nretry pass\n".utf8).write(to: record)
+                      attach("retry-pass")
+                  } else {
+                      try Data("initial failure\n".utf8).write(to: record)
+                      attach("initial-failure")
+                      XCTFail("synthetic initial failure before retry")
+                  }
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          status=0
+          TEST_RUNNER_QA_RETRY_DIR="$tmp" xcodebuild -project QARetry.xcodeproj -scheme QARetry \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -retry-tests-on-failure -test-iterations 2 \
+            -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$evidence/xcode-test.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status" | tee "$evidence/outcome.txt"
+          cp "$tmp/attempts.txt" "$evidence/attempts.txt"
+          cat "$evidence/attempts.txt"
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool get test-results tests --path "$tmp/Result.xcresult" > "$evidence/tests.json"
+          printf 'initial failure\nretry pass\n' | cmp - "$evidence/attempts.txt"
+          grep -E 'synthetic initial failure before retry|testPassesOnlyOnRetry.*passed|TEST SUCCEEDED' "$evidence/xcode-test.log" | tail -12
+          test "$status" -eq 0
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" --output-path "$evidence/attachments" > "$evidence/export-all.log"
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" --only-failures \
+            --output-path "$evidence/only-failures" > "$evidence/export-only.log"
+          python3 - "$evidence" <<'PY' | tee "$evidence/attachment-comparison.json"
+          import json
+          import sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          def markers(folder):
+              data = {p.read_bytes() for p in (evidence / folder).rglob("*") if p.is_file()}
+              return {k: ("qa-marker-" + k).encode() in data for k in ("initial-failure", "retry-pass")}
+          print(json.dumps({"full_export": markers("attachments"), "only_failures_export": markers("only-failures")}))
+          PY
+      - name: Save both attempts and attachment evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-xctest-retry-attachments
+          path: evidence/
+          retention-days: 3
+
