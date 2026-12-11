@@ -1,0 +1,49 @@
+
+name: QA Dots signed-out billing organization diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-org-signed-out' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare signed-out list and selection guidance
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p org-evidence "$s"/{home,tmp,config,npm,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          def config_count():
+              return sum(p.is_file() for parent in (s/"config",s/"project") for p in parent.rglob("*"))
+          for label, args in [("help", ["org", "--help"]), ("list-json", ["org", "list", "--json"]), ("use-fictional-json", ["org", "use", "qa-dots-nonexistent-fixture", "--json"])]:
+              before = config_count()
+              p = subprocess.run(["node", str(cli), *args], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=18)
+              out = p.stdout.replace(str(s), "<qa-tmp>")
+              err = p.stderr.replace(str(s), "<qa-tmp>")
+              pathlib.Path("org-evidence", label+".txt").write_text(out+"\nSTDERR:\n"+err)
+              try:
+                  data = json.loads(out)
+              except ValueError:
+                  data = None
+              obj = data if isinstance(data,dict) else {}
+              print(json.dumps({"case": label, "exit": p.returncode, "json_output": data is not None, "api_code": obj.get("code"), "message": str(obj.get("error") or err.strip())[:400], "local_files_delta": config_count()-before}))
+          PY
+      - name: Save signed-out organization diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-org-signed-out
+          path: org-evidence/
+          retention-days: 3
+
