@@ -1,0 +1,70 @@
+
+name: QA Dots Build Doctor shared scheme detection
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  scheme-scope:
+    if: github.head_ref == 'dots-qa-build-doctor-scheme-scope' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare shared and local-only copies of the same scheme
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          doctor="$PWD/public-skills/skills/ios-build-doctor/scripts/project_map.py"
+          tmp="$(mktemp -d)"
+          work="$tmp/shared"
+          mkdir -p "$evidence" "$work/Sources"
+          cat > "$work/project.yml" <<'YAML'
+          name: QASchemeScope
+          targets:
+            QAApp:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.schemescope
+          schemes:
+            QACustomCI:
+              build:
+                targets:
+                  QAApp: all
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$work/Sources/App.swift"
+          (cd "$work"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          scheme='QASchemeScope.xcodeproj/xcshareddata/xcschemes/QACustomCI.xcscheme'
+          test -s "$work/$scheme"
+          ditto "$work" "$tmp/user-only"
+          userdir="$tmp/user-only/QASchemeScope.xcodeproj/xcuserdata/qafixture.xcuserdatad/xcschemes"
+          mkdir -p "$userdir"
+          mv "$tmp/user-only/$scheme" "$userdir/QACustomCI.xcscheme"
+          cmp "$work/$scheme" "$userdir/QACustomCI.xcscheme"
+          for variant in shared user-only; do
+            status=0
+            python3 "$doctor" "$tmp/$variant" --json > "$evidence/$variant.json" \
+              2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s\n' "$variant" "$status"
+            python3 -m json.tool "$evidence/$variant.json"
+          done
+      - name: Save scheme resolution and diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: build-doctor-shared-schemes
+          path: evidence/
+          retention-days: 3
+
