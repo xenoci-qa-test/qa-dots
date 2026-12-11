@@ -1,0 +1,58 @@
+
+name: QA Dots public cutover links
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  public-cutover:
+    if: github.head_ref == 'dots-qa-public-cutover' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Fetch public links without login or script execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qa-public-cutover"
+          mkdir -p "$out"
+          test_path() {
+            name="$1"; url="$2"; rc=0
+            curl --silent --show-error --location --max-redirs 5 --max-time 15 --proto '=https' --proto-redir '=https' -A 'XenoBox-QA-Dots/1' -D "$out/$name.headers" -o "$out/$name.body" -w '%{http_code}\n%{url_effective}\n%{content_type}\n' "$url" > "$out/$name.meta" 2> "$out/$name.error" || rc=$?
+            python3 - "$out" "$name" "$rc" <<'PY'
+          import json, pathlib, sys, urllib.parse
+          root=pathlib.Path(sys.argv[1]); label=sys.argv[2]
+          def read(suffix):
+              p=root/(label+suffix)
+              return p.read_bytes() if p.exists() else b""
+          def route(s):
+              u=urllib.parse.urlsplit(s)
+              return {"url": urllib.parse.urlunsplit((u.scheme,u.netloc,u.path,"","")), "qa_ref_kept": urllib.parse.parse_qs(u.query).get("ref")==["qa-dots-cutover"]}
+          meta=read(".meta").decode("utf-8","replace").splitlines()
+          headers=read(".headers").decode("utf-8","replace").splitlines()
+          clean=read(".body")
+          receipt={"route":label,"curl_exit":int(sys.argv[3]),"status":meta[0] if meta else "", "final": route(meta[1]) if len(meta)>1 else {}, "content_type":meta[2] if len(meta)>2 else "", "redirects":[route(line.split(":",1)[1].strip()) for line in headers if line.lower().startswith("location:")], "body_bytes":len(clean), "shell_installer_signature":clean.startswith(b"#!"), "powershell_installer_signature":b"box installer for Windows" in clean[:500]}
+          print(json.dumps(receipt,ensure_ascii=False))
+          PY
+          }
+          {
+            test_path old-home https://xenoci.com/
+            test_path old-guide 'https://xenoci.com/guides/build-ios-app-on-windows?ref=qa-dots-cutover'
+            test_path old-setup https://docs.xenoci.com/setup
+            test_path old-setup-md https://docs.xenoci.com/setup.md
+            test_path old-installer https://xenoci.com/install.sh
+            test_path new-setup https://docs.xenobox.dev/setup
+            test_path new-setup-md https://docs.xenobox.dev/setup.md
+            test_path new-installer https://xenobox.dev/install.sh
+            test_path new-powershell https://xenobox.dev/install.ps1
+          } | tee "$out/receipt.jsonl"
+      - name: Publish only sanitized link receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-public-cutover-receipt
+          path: ${{ runner.temp }}/qa-public-cutover/receipt.jsonl
+          if-no-files-found: warn
+          retention-days: 3
+
