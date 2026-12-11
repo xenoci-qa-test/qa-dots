@@ -1,0 +1,56 @@
+
+name: QA Dots preflight source comments and string literals
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-preflight-source-lexing' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/skills
+          persist-credentials: false
+          path: public-skills
+      - name: Compare source syntax without invoking app code
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p source-evidence
+          git -C public-skills rev-parse HEAD > source-evidence/skills-sha.txt
+          python3 - <<'PY'
+          import json, os, pathlib, plistlib, subprocess, sys, tempfile, zipfile
+          script = pathlib.Path("public-skills/skills/testflight-preflight/scripts/preflight.py").resolve()
+          out = pathlib.Path("source-evidence")
+          live = "AVCaptureDevice.requestAccess(for: .video) { _ in }"
+          cases = [("live", "func scan() { " + live + " }"), ("comment-only", "// " + live), ("string-only", 'let sample = "' + live + '"'), ("url-before-live", 'func scan() { let site = "https://example.invalid"; _ = site; ' + live + ' }')]
+          with tempfile.TemporaryDirectory() as tmp:
+              clean = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp, "LC_ALL": "C"}
+              project = pathlib.Path(tmp)/"source"
+              project.mkdir()
+              for label, code in cases:
+                  (project/"CameraFixture.swift").write_text("import AVFoundation\n" + code + "\n")
+                  path = pathlib.Path(tmp)/(label+".ipa")
+                  info = {"CFBundleIdentifier": "dev.example.qadots", "CFBundleShortVersionString": "1.0.0", "CFBundleVersion": "42", "UILaunchScreen": {}, "ITSAppUsesNonExemptEncryption": False}
+
+                  privacy = {"NSPrivacyTracking": False, "NSPrivacyAccessedAPITypes": [], "NSPrivacyCollectedDataTypes": []}
+                  with zipfile.ZipFile(path, "w") as z:
+                      z.writestr("Payload/Synthetic.app/Info.plist", plistlib.dumps(info))
+                      z.writestr("Payload/Synthetic.app/PrivacyInfo.xcprivacy", plistlib.dumps(privacy))
+                  p = subprocess.run([sys.executable, str(script), "--ipa", str(path), str(project), "--json"], env=clean, cwd=tmp, capture_output=True, text=True, timeout=15)
+                  data = json.loads(p.stdout)
+                  (out/(label+".json")).write_text(p.stdout.replace(tmp, "<qa-tmp>"))
+                  findings = [{"status": x["status"], "code": x.get("code")} for x in data["findings"] if x["check"] == "purpose string"]
+                  print(json.dumps({"case": label, "exit": p.returncode, "verdict": data["verdict"], "camera_findings": findings}))
+          PY
+      - name: Save offline preflight comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-preflight-source-lexing
+          path: source-evidence/
+          retention-days: 3
+
