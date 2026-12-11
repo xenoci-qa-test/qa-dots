@@ -1,0 +1,49 @@
+
+name: QA Dots macOS archive symbol matching
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  archive-symbols:
+    if: github.head_ref == 'dots-qa-macos-archive-symbols' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 70f1ec45bd094f675088e59156dd1ceedcca2a2f
+          path: qa-fixture
+          persist-credentials: false
+      - name: Archive a fixture and match Mach-O and dSYM UUIDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          archive="$RUNNER_TEMP/QADotsSymbols.xcarchive"
+          xcodebuild -quiet \
+            -project qa-fixture/qa-ios-release/QADotsRelease.xcodeproj \
+            -scheme QADotsRelease -configuration Release \
+            -destination 'generic/platform=macOS' -archivePath "$archive" \
+            CODE_SIGNING_ALLOWED=NO DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+            'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO SKIP_INSTALL=NO archive \
+            2>&1 | tee evidence/archive.log
+          binary="$archive/Products/Applications/QADotsRelease.app/Contents/MacOS/QADotsRelease"
+          symbols="$archive/dSYMs/QADotsRelease.app.dSYM/Contents/Resources/DWARF/QADotsRelease"
+          test -f "$binary"
+          test -f "$symbols"
+          xcrun dwarfdump --uuid "$binary" | awk '/^UUID:/ {print $3, toupper($2)}' | sort | tee evidence/binary-uuids.txt
+          xcrun dwarfdump --uuid "$symbols" | awk '/^UUID:/ {print $3, toupper($2)}' | sort | tee evidence/dsym-uuids.txt
+          grep -qF '(arm64)' evidence/binary-uuids.txt
+          grep -qF '(x86_64)' evidence/binary-uuids.txt
+          diff -u evidence/binary-uuids.txt evidence/dsym-uuids.txt
+          echo 'Both Mach-O UUIDs match their debug symbols.'
+      - name: Save only validation logs and synthetic binary UUIDs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-archive-symbol-matching
+          path: evidence/
+          retention-days: 3
+
