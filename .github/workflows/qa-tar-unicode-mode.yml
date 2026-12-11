@@ -1,0 +1,72 @@
+
+name: QA Dots TAR Unicode names and executable modes
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  tar-unicode-mode:
+    if: github.head_ref == 'dots-qa-tar-unicode-mode' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Inspect and restore a synthetic PAX tar without executing files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/tar-roundtrip.jsonl
+          import json
+          import os
+          import pathlib
+          import stat
+          import subprocess
+          import tarfile
+          import tempfile
+          import unicodedata
+
+          examples = [
+              ("normal", unicodedata.normalize("NFC", "한글 결과") + "/result.txt", 0o644, b"QA result\n"),
+              ("executable", unicodedata.normalize("NFD", "테스트 도구") + "/fixture.sh", 0o755, b"#!/bin/sh\nexit 0\n"),
+          ]
+          def nfc(value):
+              return unicodedata.normalize("NFC", value)
+          with tempfile.TemporaryDirectory(prefix="qa-tar-names-") as tmp:
+              root = pathlib.Path(tmp)
+              source, restored, archive = root / "source", root / "restored", root / "fixture.tar"
+              restored.mkdir()
+              for _, name, mode, payload in examples:
+                  path = source / name
+                  path.parent.mkdir(parents=True)
+                  path.write_bytes(payload)
+                  path.chmod(mode)
+              env = {**os.environ, "COPYFILE_DISABLE": "1"}
+              subprocess.run(["tar", "--format", "pax", "-cf", str(archive), "-C", str(source), "."],
+                             env=env, check=True, timeout=30)
+              subprocess.run(["tar", "-xf", str(archive), "-C", str(restored)],
+                             env=env, check=True, timeout=30)
+              with tarfile.open(archive, "r:") as listing:
+                  members = [m for m in listing.getmembers() if m.isfile()]
+                  for label, name, mode, payload in examples:
+                      found = [m for m in members if nfc(m.name.removeprefix("./")) == nfc(name)]
+                      matches = [p for p in restored.rglob("*")
+                                 if p.is_file() and nfc(p.relative_to(restored).as_posix()) == nfc(name)]
+                      assert len(found) == len(matches) == 1, (label, found, matches)
+                      raw = listing.extractfile(found[0])
+                      assert raw is not None
+                      archive_mode = stat.S_IMODE(found[0].mode)
+                      restored_mode = stat.S_IMODE(matches[0].stat().st_mode)
+                      same = raw.read() == matches[0].read_bytes() == payload
+                      print(json.dumps({"case": label, "name_matches_nfc": True, "same_contents": same,
+                                        "archive_mode": oct(archive_mode), "restored_mode": oct(restored_mode)}))
+                      assert same and archive_mode == restored_mode == mode
+          PY
+      - name: Save TAR evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-tar-unicode-mode-evidence
+          path: evidence/
+          retention-days: 3
+
