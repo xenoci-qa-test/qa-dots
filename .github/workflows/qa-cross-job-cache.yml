@@ -1,0 +1,59 @@
+
+name: QA Dots cache across dependent macOS jobs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+env:
+  CACHE_KEY: dots-qa-cross-job-${{ github.run_id }}-${{ github.run_attempt }}
+jobs:
+  producer:
+    if: github.head_ref == 'dots-qa-cross-job-cache' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    outputs:
+      digest: ${{ steps.payload.outputs.digest }}
+    steps:
+      - name: Create synthetic build output
+        id: payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .dots-qa-cache
+          printf 'synthetic producer output\n한글 캐시\n' > .dots-qa-cache/result.txt
+          digest="$(shasum -a 256 .dots-qa-cache/result.txt | awk '{print $1}')"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+      - name: Save producer cache
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .dots-qa-cache
+          key: ${{ env.CACHE_KEY }}
+  consumer:
+    needs: producer
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Confirm the file is absent in this job before restore
+        shell: bash
+        run: test ! -e .dots-qa-cache/result.txt
+      - name: Restore producer cache
+        id: restored
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .dots-qa-cache
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: Verify exact hit and matching SHA-256
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.producer.outputs.digest }}
+          CACHE_HIT: ${{ steps.restored.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$CACHE_HIT" = true
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          actual="$(shasum -a 256 .dots-qa-cache/result.txt | awk '{print $1}')"
+          [[ "$actual" == "$EXPECTED" ]]
+          echo "Cross-job cache SHA-256 verified: $actual"
+
