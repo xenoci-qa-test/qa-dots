@@ -2,7 +2,7 @@
 name: QA Dots visionOS RealityKit sample
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -38,7 +38,7 @@ jobs:
           import SwiftUI
           import RealityKit
           @main struct QARealityApp: App {
-              var body: some Scene {
+              var body: some SwiftUI.Scene {
                   WindowGroup {
                       RealityView { content in
                           let cube = ModelEntity(mesh: .generateBox(size: 0.08),
@@ -67,4 +67,6 @@ jobs:
           name: visionos-realitykit-build
           path: evidence/
           retention-days: 3
+
+
 
