@@ -1,0 +1,56 @@
+
+name: QA Dots preflight invalid previous build input
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-preflight-invalid-previous' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/skills
+          persist-credentials: false
+          path: public-skills
+      - name: Check input errors in past build flag
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p previous-number-evidence
+          git -C public-skills rev-parse HEAD > previous-number-evidence/skills-sha.txt
+          python3 - <<'PY'
+          import json, os, pathlib, plistlib, subprocess, sys, tempfile, zipfile
+          script = pathlib.Path("public-skills/skills/testflight-preflight/scripts/preflight.py").resolve()
+          out = pathlib.Path("previous-number-evidence")
+          cases = [("control", "43", "42"), ("copy-with-label", "43", "Build 42"), ("empty-segment", "43", "42..0"), ("suffix", "43", "42b")]
+          with tempfile.TemporaryDirectory() as tmp:
+              clean = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp, "LC_ALL": "C"}
+              for label, build, previous in cases:
+                  path = pathlib.Path(tmp)/(label+".ipa")
+                  info = {"CFBundleIdentifier": "dev.example.qadots", "CFBundleShortVersionString": "1.0.0", "CFBundleVersion": build, "UILaunchScreen": {}, "ITSAppUsesNonExemptEncryption": False}
+                  privacy = {"NSPrivacyTracking": False, "NSPrivacyAccessedAPITypes": [], "NSPrivacyCollectedDataTypes": []}
+                  with zipfile.ZipFile(path, "w") as z:
+                      z.writestr("Payload/Synthetic.app/Info.plist", plistlib.dumps(info))
+                      z.writestr("Payload/Synthetic.app/PrivacyInfo.xcprivacy", plistlib.dumps(privacy))
+                  p = subprocess.run([sys.executable, str(script), "--ipa", str(path), "--last-build-number", previous, "--json"], env=clean, cwd=tmp, capture_output=True, text=True, timeout=15)
+
+                  try:
+                      data = json.loads(p.stdout)
+                  except ValueError:
+                      data = {}
+                  saved = (p.stdout + "\nSTDERR:\n" + p.stderr).replace(tmp, "<qa-tmp>").replace(str(script), "<preflight.py>")
+                  (out/(label+".txt")).write_text(saved)
+                  msg = p.stderr.strip().splitlines()
+                  print(json.dumps({"case": label, "exit": p.returncode, "verdict": data.get("verdict"), "json_output": bool(data), "traceback": "Traceback (most recent call last)" in p.stderr, "last_stderr": msg[-1][:300] if msg else None}))
+          PY
+      - name: Save offline preflight comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-preflight-invalid-previous
+          path: previous-number-evidence/
+          retention-days: 3
+
