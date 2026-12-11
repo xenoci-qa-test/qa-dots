@@ -1,0 +1,84 @@
+
+name: QA Dots iOS privacy manifest target membership
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  privacy-manifest:
+    if: github.head_ref == 'dots-qa-ios-privacy-resource' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare a bundled privacy manifest with a source-only one
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources" "$tmp/Resources"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAPrivacy
+          targets:
+            QAIncluded:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources:
+                - Sources
+                - path: Resources/PrivacyInfo.xcprivacy
+                  buildPhase: resources
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.privacyincluded
+            QAControl:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.privacycontrol
+          YAML
+          cat > "$tmp/Sources/QAPrivacyApp.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAPrivacyApp: App {
+              var body: some Scene { WindowGroup { Text("QA Privacy Resource") } }
+          }
+          SWIFT
+          cat > "$tmp/Resources/PrivacyInfo.xcprivacy" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>NSPrivacyTracking</key><false/>
+            <key>NSPrivacyCollectedDataTypes</key><array/>
+            <key>NSPrivacyAccessedAPITypes</key><array/>
+          </dict>
+          </plist>
+          PLIST
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QAPrivacy.xcodeproj -target QAIncluded -target QAControl \
+            -configuration Release -sdk iphoneos "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          test -x "$tmp/products/QAIncluded.app/QAIncluded"
+          test -x "$tmp/products/QAControl.app/QAControl"
+          bundled="$tmp/products/QAIncluded.app/PrivacyInfo.xcprivacy"
+          test -s "$bundled"
+          test ! -e "$tmp/products/QAControl.app/PrivacyInfo.xcprivacy"
+          cmp "$tmp/Resources/PrivacyInfo.xcprivacy" "$bundled"
+          plutil -lint "$bundled" | tee "$evidence/plist-lint.txt"
+          cp "$bundled" "$evidence/PrivacyInfo.xcprivacy"
+          printf '%s\n' 'resource_target=present_and_identical' 'source_only_target=absent' | tee "$evidence/membership.txt"
+      - name: Save resource membership evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-privacy-manifest-membership
+          path: evidence/
+          retention-days: 3
+
