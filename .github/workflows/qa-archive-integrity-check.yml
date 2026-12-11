@@ -1,0 +1,70 @@
+
+name: QA Dots verify archive integrity before accepting evidence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  archive-integrity:
+    if: github.head_ref == 'dots-qa-archive-integrity-check' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare parser and checksum on locally generated archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/archive-integrity.jsonl
+          import hashlib
+          import io
+          import json
+          import tarfile
+          import zipfile
+
+          payload = b"synthetic qa result\n" * 600
+          def make(kind):
+              stream = io.BytesIO()
+              if kind == "ZIP":
+                  with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+                      archive.writestr("result.txt", payload)
+              else:
+                  with tarfile.open(fileobj=stream, mode="w") as archive:
+                      member = tarfile.TarInfo("result.txt")
+                      member.size = len(payload)
+                      archive.addfile(member, io.BytesIO(payload))
+              return stream.getvalue()
+
+          def parser(kind, data):
+              stream = io.BytesIO(data)
+              try:
+                  if kind == "ZIP":
+                      with zipfile.ZipFile(stream) as archive:
+                          return archive.read("result.txt") == payload, None
+                  with tarfile.open(fileobj=stream, mode="r:") as archive:
+                      member = archive.getmember("result.txt")
+                      return archive.extractfile(member).read() == payload, None
+              except (tarfile.TarError, zipfile.BadZipFile, EOFError, KeyError) as exc:
+                  return False, type(exc).__name__
+
+          for format_name in ("ZIP", "TAR"):
+              original = make(format_name)
+              expected = hashlib.sha256(original).digest()
+              for label, data in [("valid", original), ("short-body", original[:len(original)//2]),
+                                  ("short-trailer", original[:-20])]:
+                  parsed, error = parser(format_name, data)
+                  checksum = hashlib.sha256(data).digest() == expected
+                  accepted = checksum and parsed
+                  print(json.dumps({"case": label, "format": format_name, "parser_reads_payload": parsed,
+                                    "parser_error": error, "sha256_matches": checksum, "accepted": accepted}))
+                  assert accepted == (label == "valid"), (format_name, label)
+          PY
+      - name: Save local integrity evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-archive-integrity-evidence
+          path: evidence/
+          retention-days: 3
+
