@@ -1,0 +1,78 @@
+
+name: QA Dots iOS and Mac Catalyst app targets
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  catalyst:
+    if: github.head_ref == 'dots-qa-mac-catalyst' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - name: Build the same SwiftUI source for iOS and Mac Catalyst
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QACatalyst
+          targets:
+            QACatalyst:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.catalystfixture
+                  GENERATE_INFOPLIST_FILE: YES
+                  SUPPORTS_MACCATALYST: YES
+                  DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: YES
+                  TARGETED_DEVICE_FAMILY: "1,2"
+          schemes:
+            QACatalyst:
+              build:
+                targets:
+                  QACatalyst: all
+          YAML
+          cat > "$tmp/Sources/QACatalystApp.swift" <<'SWIFT'
+          import SwiftUI
+          @main
+          struct QACatalystApp: App {
+              var body: some Scene { WindowGroup { Text("QA Catalyst") } }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -project QACatalyst.xcodeproj -scheme QACatalyst -showdestinations 2>&1 | tee "$evidence/destinations.log"
+          build() {
+            local case_name="$1" destination="$2"
+            xcodebuild -quiet -project QACatalyst.xcodeproj -scheme QACatalyst \
+              -configuration Release -destination "$destination" \
+              -derivedDataPath "$tmp/$case_name-derived" \
+              "CONFIGURATION_BUILD_DIR=$tmp/$case_name-products" CODE_SIGNING_ALLOWED=NO \
+              build 2>&1 | tee "$evidence/$case_name-build.log"
+          }
+          build ios 'generic/platform=iOS'
+          build catalyst 'generic/platform=macOS,variant=Mac Catalyst'
+          device="$tmp/ios-products/QACatalyst.app/QACatalyst"
+          mac="$tmp/catalyst-products/QACatalyst.app/Contents/MacOS/QACatalyst"
+          test -x "$device"
+          test -x "$mac"
+          xcrun vtool -show-build "$device" | tee "$evidence/ios-platform.txt"
+          xcrun vtool -show-build "$mac" | tee "$evidence/catalyst-platform.txt"
+          grep -Eq 'platform[[:space:]]+IOS$' "$evidence/ios-platform.txt"
+          grep -Eq 'platform[[:space:]]+MACCATALYST$' "$evidence/catalyst-platform.txt"
+          echo 'iOS and Mac Catalyst executable platforms verified.'
+      - name: Save destination, build and binary metadata
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-mac-catalyst-build
+          path: evidence/
+          retention-days: 3
+
