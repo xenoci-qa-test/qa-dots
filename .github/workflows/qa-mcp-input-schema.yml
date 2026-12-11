@@ -1,0 +1,116 @@
+
+name: QA Dots Box MCP input schema usability
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  protocol:
+    if: github.head_ref == 'dots-qa-mcp-input-schema' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect declared tool inputs without calling any tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/schema-summary.json"
+          import json, os, pathlib, select, subprocess, sys, time
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                 "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          with (evidence / "mcp.stderr").open("wb") as stderr:
+              p = subprocess.Popen([str(tmp / "cli/node_modules/.bin/box"), "mcp"],
+                  cwd=tmp / "empty", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                  stderr=stderr, bufsize=0)
+              buf = bytearray()
+              def send(method, ident=None, params=None):
+                  item = {"jsonrpc": "2.0", "method": method}
+                  if ident is not None: item["id"] = ident
+                  if params is not None: item["params"] = params
+                  p.stdin.write((json.dumps(item) + "\n").encode())
+                  p.stdin.flush()
+              def receive(ident):
+                  deadline = time.monotonic() + 8
+                  while True:
+                      if b"\n" in buf:
+                          line, rest = buf.split(b"\n", 1)
+                          buf[:] = rest
+                          msg = json.loads(line)
+                          if msg.get("id") == ident:
+                              (evidence / f"response-{ident}.json").write_text(json.dumps(msg))
+                              return msg
+                          continue
+                      left = deadline - time.monotonic()
+                      if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+                          raise TimeoutError(f"No response for {ident}")
+                      data = os.read(p.stdout.fileno(), 65536)
+                      if not data: raise RuntimeError(f"MCP closed before reply {ident}")
+                      buf.extend(data)
+              try:
+                  send("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "dots-qa-synthetic", "version": "1"}})
+                  init = receive(1)
+                  assert "result" in init
+                  send("notifications/initialized")
+                  send("tools/list", 2)
+                  reply = receive(2)
+                  tools = reply["result"]["tools"]
+                  issues = []
+                  seen = set()
+                  type_match = {"string": lambda x: isinstance(x, str),
+                                "integer": lambda x: type(x) is int,
+                                "number": lambda x: type(x) in (int, float),
+                                "boolean": lambda x: type(x) is bool,
+                                "object": lambda x: isinstance(x, dict),
+                                "array": lambda x: isinstance(x, list),
+                                "null": lambda x: x is None}
+                  for tool in tools:
+                      name = tool["name"]
+                      if name in seen:
+                          issues.append({"tool": name, "finding": "duplicate-name"})
+                      seen.add(name)
+                      schema = tool.get("inputSchema", {})
+                      props = schema.get("properties", {})
+                      if schema.get("type") != "object":
+                          issues.append({"tool": name, "finding": "root-type-not-object"})
+                      if schema.get("additionalProperties") is False:
+                          for field in schema.get("required", []):
+                              if field not in props:
+                                  issues.append({"tool": name, "field": field,
+                                                 "finding": "required-but-not-allowed-by-properties"})
+                      for field, spec in props.items():
+                          if not isinstance(spec, dict) or "default" not in spec:
+                              continue
+                          default = spec["default"]
+                          typ = spec.get("type")
+                          if isinstance(typ, str) and typ in type_match and not type_match[typ](default):
+                              issues.append({"tool": name, "field": field, "finding": "default-type-mismatch"})
+                          if isinstance(spec.get("enum"), list) and default not in spec["enum"]:
+                              issues.append({"tool": name, "field": field, "finding": "default-not-in-enum"})
+                  print(json.dumps({"negotiated_protocol": init["result"].get("protocolVersion"),
+                                    "tool_count": len(tools), "sampled_schema_issues": issues}, indent=2))
+              finally:
+                  p.terminate()
+                  try:
+                      p.wait(timeout=3)
+                  except subprocess.TimeoutExpired:
+                      p.kill()
+                      p.wait(timeout=3)
+          PY
+      - name: Save local protocol evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-mcp-input-schema
+          path: evidence/
+          retention-days: 3
+
+
+
