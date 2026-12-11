@@ -1,0 +1,55 @@
+
+name: QA Dots CLI ignore rules with synthetic files
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-ignore-rules:
+    if: github.head_ref == 'dots-qa-cli-ignore-rules' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify documented selection with a local upload preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-ignore"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          cp -R qa-ios-release/. "$s/project/"
+          git -C "$s/project" init -q
+          mkdir -p "$s/project/.box"
+          printf '%s\n' '.box/' 'generated.txt' > "$s/project/.gitignore"
+          printf '%s\n' '!generated.txt' 'local-notes.txt' > "$s/project/.boxignore"
+          printf '%s\n' 'synthetic placeholder only' > "$s/project/.env"
+          printf '%s\n' 'public synthetic template' > "$s/project/.env.example"
+          printf '%s\n' 'synthetic generated data' > "$s/project/generated.txt"
+          printf '%s\n' 'synthetic ignored note' > "$s/project/local-notes.txt"
+          printf '#!/bin/bash\n:\n' > "$s/project/.box/setup"
+          chmod +x "$s/project/.box/setup"
+          env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$s/npm/node_modules/@xenoci/box/bin/box.js" build --path "$s/project" --dry-run --json >"$s/out/preview.jsonl"
+          python3 - "$s/out/preview.jsonl" <<'PY'
+          import json,pathlib,sys
+          items=[json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+          result=next(x for x in reversed(items) if "files" in x)
+          names=set(result["files"])
+          cases={".env":False, ".env.example":True, "generated.txt":True, "local-notes.txt":False, ".box/setup":True}
+          for name, expected in cases.items():
+              print(f"[QA] {name} present={name in names} expected={expected}")
+          if any((name in names)!=expected for name,expected in cases.items()):
+              raise SystemExit("documented selection differs")
+          PY
+      - name: Publish file list only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-ignore-transcript
+          path: ${{ runner.temp }}/qa-cli-ignore/out/
+          if-no-files-found: warn
+          retention-days: 3
+
