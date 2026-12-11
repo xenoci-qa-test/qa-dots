@@ -1,0 +1,73 @@
+
+name: QA Dots reproducible local ZIP packaging
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  reproducible-zip:
+    if: github.head_ref == 'dots-qa-zip-reproducible' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare ZIP fingerprints after timestamp and order changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/zip-reproducibility.json
+          import hashlib
+          import io
+          import json
+          import os
+          import pathlib
+          import stat
+          import tempfile
+          import zipfile
+
+          names = ["한글 결과.txt", "fixture.sh"]
+          with tempfile.TemporaryDirectory(prefix="qa-repro-zip-") as scratch:
+              root = pathlib.Path(scratch)
+              (root / names[0]).write_bytes(b"synthetic result\n")
+              (root / names[1]).write_bytes(b"#!/bin/sh\nexit 0\n")
+              (root / names[0]).chmod(0o644)
+              (root / names[1]).chmod(0o755)
+              def digest(order, reproducible):
+                  stream = io.BytesIO()
+                  with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
+                      for name in (sorted(order) if reproducible else order):
+                          path = root / name
+                          if not reproducible:
+                              archive.write(path, arcname=name)
+                              continue
+                          header = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+                          header.create_system = 3
+                          header.external_attr = (stat.S_IFREG | stat.S_IMODE(path.stat().st_mode)) << 16
+                          archive.writestr(header, path.read_bytes())
+                  return hashlib.sha256(stream.getvalue()).hexdigest()
+              for name in names:
+                  os.utime(root / name, (1577836800, 1577836800))
+              default_before = digest(names, False)
+              fixed_before = digest(names, True)
+              for name in names:
+                  os.utime(root / name, (1609459200, 1609459200))
+              default_after = digest(list(reversed(names)), False)
+              fixed_after = digest(list(reversed(names)), True)
+              (root / names[1]).chmod(0o644)
+              fixed_mode_change = digest(names, True)
+              result = {"default_unchanged": default_before == default_after,
+                        "fixed_unchanged": fixed_before == fixed_after,
+                        "executable_mode_changes_fixed_hash": fixed_after != fixed_mode_change}
+              print(json.dumps(result))
+              assert result == {"default_unchanged": False, "fixed_unchanged": True,
+                                "executable_mode_changes_fixed_hash": True}, result
+          PY
+      - name: Save ZIP fingerprint evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-reproducible-zip-fingerprints
+          path: evidence/
+          retention-days: 3
+
