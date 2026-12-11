@@ -1,0 +1,72 @@
+
+name: QA Dots ZIP roundtrip for Unicode paths and modes
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  zip-unicode-roundtrip:
+    if: github.head_ref == 'dots-qa-zip-unicode-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Roundtrip a self-generated archive without running its files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/zip-roundtrip.jsonl
+          import hashlib
+          import json
+          import pathlib
+          import stat
+          import subprocess
+          import tempfile
+          import unicodedata
+          import zipfile
+
+          def nfc(value):
+              return unicodedata.normalize("NFC", value)
+
+          examples = [
+              ("composed-text", nfc("한글 결과") + "/result.txt", b"synthetic result\n", 0o644),
+              ("decomposed-executable", unicodedata.normalize("NFD", "테스트 도구") + "/fixture.sh",
+               b"#!/bin/sh\nexit 0\n", 0o755),
+          ]
+          with tempfile.TemporaryDirectory(prefix="qa-zip-roundtrip-") as tmp:
+              base = pathlib.Path(tmp)
+              source, target = base / "bundle", base / "decoded"
+              target.mkdir()
+              archive = base / "qa.zip"
+              for label, name, data, mode in examples:
+                  path = source / name
+                  path.parent.mkdir(parents=True)
+                  path.write_bytes(data)
+                  path.chmod(mode)
+              subprocess.run(["ditto", "-c", "-k", "--keepParent", str(source), str(archive)], check=True, timeout=30)
+              with zipfile.ZipFile(archive) as packed:
+                  in_zip = [f.filename for f in packed.infolist() if not f.is_dir()]
+              subprocess.run(["ditto", "-x", "-k", str(archive), str(target)], check=True, timeout=30)
+              for label, name, data, mode in examples:
+                  expected = "bundle/" + nfc(name)
+                  matches = [p for p in target.rglob("*") if p.is_file() and nfc(p.relative_to(target).as_posix()) == expected]
+                  zip_names = [x for x in in_zip if nfc(x) == expected]
+                  assert len(matches) == len(zip_names) == 1, (label, in_zip, matches)
+                  observed = matches[0]
+                  payload = observed.read_bytes()
+                  actual_mode = stat.S_IMODE(observed.stat().st_mode)
+                  print(json.dumps({"case": label, "zip_name_utf8": zip_names[0].encode().hex(),
+                                    "restored_name_utf8": observed.relative_to(target).as_posix().encode().hex(),
+                                    "sha256": hashlib.sha256(payload).hexdigest(), "content_same": payload == data,
+                                    "expected_mode": oct(mode), "restored_mode": oct(actual_mode)}))
+                  assert payload == data and actual_mode == mode, label
+          PY
+      - name: Publish local archive roundtrip evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-zip-unicode-roundtrip
+          path: evidence/
+          retention-days: 3
+
