@@ -1,0 +1,71 @@
+
+name: QA Dots Box iPad-only simulator plan
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  ipad-only-device-plan:
+    if: github.head_ref == 'dots-qa-box-ipad-device-family' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - name: Build unsigned fixture apps and inspect local Box preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          for variant in iphone-only ipad-only; do
+            family=1
+            if [[ "$variant" == ipad-only ]]; then family=2; fi
+            root="$tmp/$variant"
+            mkdir -p "$root/Sources"
+            cat > "$root/project.yml" <<YAML
+          name: FamilyQA
+          targets:
+            FamilyQA:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.familyfixture
+                  GENERATE_INFOPLIST_FILE: YES
+                  TARGETED_DEVICE_FAMILY: "$family"
+          YAML
+            printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$root/Sources/App.swift"
+            (cd "$root"; xcodegen generate) > "$evidence/$variant-generate.log" 2>&1
+            xcodebuild -quiet -project "$root/FamilyQA.xcodeproj" -scheme FamilyQA \
+              -configuration Release -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath "$tmp/Derived-$variant" "CONFIGURATION_BUILD_DIR=$tmp/Products-$variant" \
+              CODE_SIGNING_ALLOWED=NO build > "$evidence/$variant-build.log" 2>&1
+            status=0
+            (cd "$root"; env -i PATH="$PATH" HOME="$tmp/home" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/cli/node_modules/.bin/box" build --dry-run --json) \
+              > "$evidence/$variant-box.json" 2> "$evidence/$variant-box.stderr" || status=$?
+            python3 - "$variant" "$family" "$tmp/Products-$variant/FamilyQA.app/Info.plist" "$evidence/$variant-box.json" "$status" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json
+          import plistlib
+          import sys
+          with open(sys.argv[3], "rb") as f:
+              actual = plistlib.load(f)["UIDeviceFamily"]
+          assert actual == [int(sys.argv[2])], actual
+          with open(sys.argv[4]) as f:
+              preview = json.load(f)
+          print(json.dumps({"case": sys.argv[1], "app_device_family": actual, "box_exit": int(sys.argv[5]), "preview": preview}))
+          PY
+          done
+      - name: Save generated fixture and dry-run evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-ipad-device-family-diagnostics
+          path: evidence/
+          retention-days: 3
+
