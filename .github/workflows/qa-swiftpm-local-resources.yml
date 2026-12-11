@@ -1,0 +1,78 @@
+
+name: QA Dots SwiftPM local dependency resources
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  swiftpm-resources:
+    if: github.head_ref == 'dots-qa-swiftpm-local-resources' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build and test a local package resource
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          fixture="$(mktemp -d)"
+          mkdir -p "$fixture/LocalAssets/Sources/LocalAssets/Resources" "$fixture/App/Tests/ResourceTests"
+          cat > "$fixture/LocalAssets/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "LocalAssets",
+              products: [.library(name: "LocalAssets", targets: ["LocalAssets"])],
+              targets: [.target(name: "LocalAssets", resources: [.copy("Resources")])]
+          )
+          SWIFT
+          cat > "$fixture/LocalAssets/Sources/LocalAssets/Assets.swift" <<'SWIFT'
+          import Foundation
+          public enum Assets {
+              public static func greeting() throws -> String {
+                  let url = try Bundle.module.url(forResource: "Greeting", withExtension: "txt", subdirectory: "Resources")
+                      .unwrapResource()
+                  return try String(contentsOf: url, encoding: .utf8)
+              }
+          }
+          private extension Optional where Wrapped == URL {
+              func unwrapResource() throws -> URL {
+                  guard let url = self else { throw CocoaError(.fileNoSuchFile) }
+                  return url
+              }
+          }
+          SWIFT
+          printf '안녕하세요 💡\n' > "$fixture/LocalAssets/Sources/LocalAssets/Resources/Greeting.txt"
+          cat > "$fixture/App/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "FixtureApp",
+              dependencies: [.package(path: "../LocalAssets")],
+              targets: [.testTarget(name: "ResourceTests", dependencies: [
+                  .product(name: "LocalAssets", package: "LocalAssets")
+              ])]
+          )
+          SWIFT
+          cat > "$fixture/App/Tests/ResourceTests/ResourceTests.swift" <<'SWIFT'
+          import XCTest
+          import LocalAssets
+          final class ResourceTests: XCTestCase {
+              func testTransitiveResourceContents() throws {
+                  XCTAssertEqual(try Assets.greeting(), "안녕하세요 💡\n")
+              }
+          }
+          SWIFT
+          swift --version | tee evidence/toolchain.txt
+          swift test --package-path "$fixture/App" 2>&1 | tee evidence/swift-test.log
+          find "$fixture/App/.build" -name Greeting.txt -print | tee evidence/bundle-path.txt
+          test -s evidence/bundle-path.txt
+      - name: Save build and test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: swiftpm-local-resources
+          path: evidence/
+          retention-days: 3
+
