@@ -1,0 +1,52 @@
+
+name: QA Dots published installer parity
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  installer-parity:
+    if: github.head_ref == 'dots-qa-public-installer-parity' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Xeno-CI/box-cli
+          ref: main
+          path: public-source
+          persist-credentials: false
+      - name: Compare installer bytes without executing them
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/qa-installer-parity"
+          mkdir -p "$out"
+          git -C public-source rev-parse HEAD | tee "$out/source-commit.txt"
+          for name in install.sh install.ps1; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 20 -A 'XenoBox-QA-Dots/1' "https://xenobox.dev/$name" -o "$out/live-$name"
+          done
+          python3 - "$out" <<'PY' | tee "$out/comparison.jsonl"
+          import pathlib, hashlib, json, sys
+          out=pathlib.Path(sys.argv[1])
+          def norm(b):
+              return b.decode("utf-8-sig", "replace").replace("\r\n","\n").strip()
+          for name in ("install.sh","install.ps1"):
+              src=(pathlib.Path("public-source")/name).read_bytes()
+              live=(out/f"live-{name}").read_bytes()
+              text=norm(live)
+              report={"name":name,"byte_match":src==live,"text_match":norm(src)==text,"live_bytes":len(live),"source_bytes":len(src),"live_sha256":hashlib.sha256(live).hexdigest(),"source_sha256":hashlib.sha256(src).hexdigest(),"live_has_expected_repo_marker":(text.startswith("#!") if name.endswith(".sh") else "$ErrorActionPreference" in text),"live_default_xenobox":"https://xenobox.dev" in text,"live_mentions_old_host":"https://xenoci.com" in text}
+              print(json.dumps(report))
+          PY
+      - name: Publish only the comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-installer-parity-receipt
+          path: |
+            ${{ runner.temp }}/qa-installer-parity/source-commit.txt
+            ${{ runner.temp }}/qa-installer-parity/comparison.jsonl
+          if-no-files-found: warn
+          retention-days: 3
+
