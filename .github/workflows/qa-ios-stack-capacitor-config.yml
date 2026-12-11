@@ -1,0 +1,79 @@
+
+name: QA Dots iOS helper Capacitor config precedence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  capacitor-config:
+    if: github.head_ref == 'dots-qa-ios-stack-capacitor-config' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare checked appId to the config that Capacitor loads
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          helper="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/base/ios/Sources"
+          npm install --prefix "$tmp/resolver" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @capacitor/cli@7.4.3 > "$evidence/npm.log" 2>&1
+          cat > "$tmp/base/ios/project.yml" <<'YAML'
+          name: QACapacitor
+          targets:
+            QACapacitor:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.capnative
+                  GENERATE_INFOPLIST_FILE: YES
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/base/ios/Sources/App.swift"
+          (cd "$tmp/base/ios"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          printf '%s\n' '{"name":"qa-capacitor","version":"1.0.0","dependencies":{"@capacitor/core":"7.4.3","@capacitor/ios":"7.4.3"}}' > "$tmp/base/package.json"
+          printf '%s\n' '{"appId":"dev.xenobox.qa.capnative","appName":"QA Capacitor","webDir":"dist"}' > "$tmp/base/capacitor.config.json"
+          for variant in json-only js-overrides; do
+            work="$tmp/$variant"
+            ditto "$tmp/base" "$work"
+            if [[ "$variant" == js-overrides ]]; then
+              printf '%s\n' 'module.exports = { appId: "dev.xenobox.qa.capoverride", appName: "QA Capacitor", webDir: "dist" };' > "$work/capacitor.config.js"
+            fi
+            (cd "$work"; node - "$tmp/resolver/node_modules/@capacitor/cli/dist/config.js" <<'JS'
+          const { loadConfig } = require(process.argv[2]);
+          loadConfig().then(({ app }) => {
+            console.log(JSON.stringify({ appId: app.appId, source: app.extConfigName }));
+          }).catch((e) => { console.error(e.message); process.exitCode = 1; });
+          JS
+            ) > "$evidence/$variant-resolved.json"
+            status=0
+            python3 "$helper" "$work" --json > "$evidence/$variant-helper.json" 2> "$evidence/$variant-helper.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant-resolved.json" "$evidence/$variant-helper.json" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              resolved = json.load(f)
+          with open(sys.argv[4]) as f:
+              helper = json.load(f)
+          print(json.dumps({"case": sys.argv[1], "helper_exit": int(sys.argv[2]), "capacitor_resolved": resolved,
+              "helper_findings": [x for x in helper.get("findings", []) if x.get("check") == "capacitor_bundle_identifier"]}))
+          PY
+          done
+      - name: Save resolved configuration and public helper output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-helper-capacitor-config
+          path: evidence/
+          retention-days: 3
+
