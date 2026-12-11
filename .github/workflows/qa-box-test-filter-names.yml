@@ -1,0 +1,70 @@
+
+name: QA Dots Box test-filter name validation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  test-filter-names:
+    if: github.head_ref == 'dots-qa-box-test-filter-names' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: f59c3ae311f0214e9836bd26182f7f504fc53583
+          path: qa-fixture
+          persist-credentials: false
+      - name: Discover SwiftPM tests and compare local Box filters
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          cp -R qa-fixture/Package.swift qa-fixture/Sources qa-fixture/Tests "$tmp/project/"
+          (cd "$tmp/project"; swift test list --scratch-path "$tmp/swift-scratch") > "$evidence/swift-tests.txt" 2> "$evidence/swift-tests.stderr"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          listed = (out / "swift-tests.txt").read_text().splitlines()
+          names = [x.strip() for x in listed if re.fullmatch(r"QADotsTests\.[\w]+/[\w]+", x.strip())]
+          assert names, listed
+          valid = names[0].replace(".", "/", 1)
+          typo = valid + "Typo"
+          assert typo not in {x.replace(".", "/", 1) for x in names}
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          for case, flag, value in [("only-valid", "--only-testing", valid),
+                                    ("only-typo", "--only-testing", typo),
+                                    ("skip-valid", "--skip-testing", valid),
+                                    ("skip-typo", "--skip-testing", typo)]:
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "test", "--dry-run", "--json", flag, value],
+                                 cwd=tmp / "project", env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=20)
+              (out / f"{case}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{case}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              try:
+                  data = json.loads(p.stdout)
+              except ValueError:
+                  data = {}
+              plan = data.get("plan") or {}
+              print(json.dumps({"case": case, "filter": value, "exists": value == valid, "exit": p.returncode,
+                                "ok": data.get("ok"), "tests": plan.get("tests"), "warnings": plan.get("warnings"),
+                                "blocker": plan.get("blocker"), "error": data.get("error"), "stderr": p.stderr[:250]}))
+          PY
+      - name: Save names and local preview evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-test-filter-name-diagnostics
+          path: evidence/
+          retention-days: 3
+
