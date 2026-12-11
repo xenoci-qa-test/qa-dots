@@ -1,0 +1,61 @@
+
+name: QA Dots Box signed-out JSON exit codes
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  exit-codes:
+    if: github.head_ref == 'dots-qa-box-exit-code-docs' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare signed-out status exits to the public README
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/empty"
+          npm view @xenoci/box dist-tags --json --fetch-retries=0 --fetch-timeout=30000 | tee "$evidence/dist-tags.json"
+          for version in 0.2.13 0.2.14; do
+            mkdir -p "$tmp/$version-home"
+            npm install --prefix "$tmp/$version" --no-audit --no-fund --ignore-scripts \
+              --fetch-retries=0 --fetch-timeout=30000 "@xenoci/box@$version" > "$evidence/$version-npm.log" 2>&1
+          done
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/exit-code-comparison.jsonl"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          cases = [("status", ["status", "--json"]), ("org-list", ["org", "list", "--json"]),
+                   ("xcodes", ["xcodes", "--json"]), ("help", ["--help"])]
+          tags = json.loads((evidence / "dist-tags.json").read_text())
+          for version in ("0.2.13", "0.2.14"):
+              for label, args in cases:
+                  try:
+                      p = subprocess.run([str(tmp / version / "node_modules/.bin/box"), *args],
+                          cwd=tmp / "empty", stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          env={"PATH": os.environ["PATH"], "HOME": str(tmp / (version + "-home")),
+                               "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}, timeout=12)
+                  except subprocess.TimeoutExpired:
+                      print(json.dumps({"version": version, "case": label, "timeout": True}))
+                      continue
+                  (evidence / f"{version}-{label}.stdout").write_text(p.stdout)
+                  (evidence / f"{version}-{label}.stderr").write_text(p.stderr)
+                  try:
+                      parsed = json.loads(p.stdout)
+                  except ValueError:
+                      parsed = None
+                  print(json.dumps({"version": version,
+                      "tags": sorted(k for k, v in tags.items() if v == version),
+                      "case": label, "exit": p.returncode, "json": parsed,
+                      "stderr": p.stderr[:320]}))
+          PY
+      - name: Save local exit-code comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-signed-out-exit-codes
+          path: evidence/
+          retention-days: 3
+
