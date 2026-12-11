@@ -1,0 +1,67 @@
+
+name: QA Dots distinguish readable archives from complete results
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  artifact-required-results:
+    if: github.head_ref == 'dots-qa-artifact-required-results' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate required entries in normal synthetic ZIP files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/required-results.jsonl
+          import hashlib
+          import io
+          import json
+          import zipfile
+
+          correct = {"test-summary.json": b'{"passedTests":1,"failedTests":0}', "run.log": b"QA result\n"}
+          separately_expected = {name: hashlib.sha256(payload).digest() for name, payload in correct.items()}
+
+          def sample(entries):
+              output = io.BytesIO()
+              with zipfile.ZipFile(output, "w") as archive:
+                  for name, payload in entries.items():
+                      archive.writestr(name, payload)
+              return output.getvalue()
+
+          cases = [
+              ("complete", correct, []),
+              ("absent-summary", {"run.log": correct["run.log"]}, ["missing:test-summary.json"]),
+              ("empty-summary", {**correct, "test-summary.json": b""}, ["empty:test-summary.json"]),
+              ("different-summary", {**correct, "test-summary.json": b'{"passedTests":0,"failedTests":0}'},
+               ["content-mismatch:test-summary.json"]),
+          ]
+          for label, entries, expected in cases:
+              with zipfile.ZipFile(io.BytesIO(sample(entries))) as archive:
+                  crc_ok = archive.testzip() is None
+                  findings = []
+                  listed = set(archive.namelist())
+                  for name, expected_hash in separately_expected.items():
+                      if name not in listed:
+                          findings.append("missing:" + name)
+                          continue
+                      content = archive.read(name)
+                      if not content:
+                          findings.append("empty:" + name)
+                      elif hashlib.sha256(content).digest() != expected_hash:
+                          findings.append("content-mismatch:" + name)
+                  print(json.dumps({"case": label, "zip_crc_ok": crc_ok, "required_results_ok": not findings,
+                                    "findings": findings}))
+                  assert crc_ok and findings == expected, label
+          PY
+      - name: Save local validation evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-artifact-required-results
+          path: evidence/
+          retention-days: 3
+
