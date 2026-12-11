@@ -1,0 +1,26 @@
+
+name: QA Dots native macOS SwiftUI
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  macos-swiftui:
+    if: github.head_ref == 'dots-qa-macos-swiftui' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the native SwiftUI executable
+        shell: bash
+        working-directory: qa-macos
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          swift build
+          binary="$(swift build --show-bin-path)/QAMac"
+          test -x "$binary"
+          file "$binary"
+
