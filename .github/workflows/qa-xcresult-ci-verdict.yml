@@ -1,0 +1,67 @@
+
+name: QA Dots xcresult CI verdict controls
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-ci-verdict:
+    if: github.head_ref == 'dots-qa-xcresult-ci-verdict' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare CI verdicts against recorded result shapes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/verdicts.jsonl
+          import json
+          def summary(passed, failed, skipped):
+              return {"passedTests": passed, "failedTests": failed, "skippedTests": skipped,
+                      "totalTestCount": passed + failed + skipped}
+          def verdict(exit_code, counts, compiler_error=False):
+              if compiler_error:
+                  return "build_error"
+              if not isinstance(counts, dict):
+                  return "result_missing"
+              fields = ["passedTests", "failedTests", "skippedTests", "totalTestCount"]
+              if any(type(counts.get(k)) is not int or counts[k] < 0 for k in fields):
+                  return "result_invalid"
+              passed, failed, skipped, total = (counts[k] for k in fields)
+              if passed + failed + skipped != total:
+                  return "result_count_mismatch"
+              if failed:
+                  return "test_failed"
+              if exit_code != 0:
+                  return "command_failed"
+              if total == 0:
+                  return "zero_tests"
+              if skipped == total:
+                  return "all_skipped"
+              return "passed"
+          cases = [
+              ("pass", 0, summary(1, 0, 0), False, "passed"),
+              ("pass-and-skip", 0, summary(1, 0, 1), False, "passed"),
+              ("zero-match", 0, summary(0, 0, 0), False, "zero_tests"),
+              ("all-skipped", 0, summary(0, 0, 2), False, "all_skipped"),
+              ("assertion", 65, summary(0, 1, 0), False, "test_failed"),
+              ("compile", 65, summary(0, 0, 0), True, "build_error"),
+              ("missing-bundle", 70, summary(0, 0, 0), False, "command_failed"),
+              ("missing-result", 0, None, False, "result_missing"),
+              ("corrupt-counts", 0, {**summary(1, 0, 0), "totalTestCount": 2}, False, "result_count_mismatch"),
+          ]
+          for name, code, data, compile_error, expected in cases:
+              actual = verdict(code, data, compile_error)
+              print(json.dumps({"case": name, "xcode_exit": code, "actual": actual, "expected": expected}))
+              assert actual == expected, (name, actual, expected)
+          PY
+      - name: Save classification proof
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-xcresult-ci-verdicts
+          path: evidence/
+          retention-days: 3
+
