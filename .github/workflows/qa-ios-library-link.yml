@@ -1,0 +1,54 @@
+
+name: QA Dots iOS library consumer link
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  consumer-link:
+    if: github.head_ref == 'dots-qa-ios-library-link' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Link the matching slices and reject a wrong-platform slice
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          tmp="$(mktemp -d)"
+          printf 'int qa_answer(void) { return 42; }\n' > "$tmp/lib.c"
+          printf 'int qa_answer(void);\nint main(void) { return qa_answer() == 42 ? 0 : 1; }\n' > "$tmp/main.c"
+          make_lib() {
+            local sdk="$1" target="$2"
+            xcrun --sdk "$sdk" clang -target "$target" -c "$tmp/lib.c" -o "$tmp/$sdk.o"
+            xcrun libtool -static -o "$tmp/$sdk.a" "$tmp/$sdk.o"
+          }
+          make_lib iphoneos arm64-apple-ios17.0
+          make_lib iphonesimulator arm64-apple-ios17.0-simulator
+          link() {
+            local sdk="$1" target="$2" archive="$3" out="$4"
+            xcrun --sdk "$sdk" clang -target "$target" \
+              -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
+              "$tmp/main.c" "$tmp/$archive.a" -o "$tmp/$out"
+          }
+          link iphoneos arm64-apple-ios17.0 iphoneos device 2>&1 | tee evidence/device-link.log
+          link iphonesimulator arm64-apple-ios17.0-simulator iphonesimulator simulator 2>&1 | tee evidence/simulator-link.log
+          xcrun vtool -show-build "$tmp/device" | tee evidence/device-platform.txt
+          xcrun vtool -show-build "$tmp/simulator" | tee evidence/simulator-platform.txt
+          grep -Eq 'platform[[:space:]]+IOS$' evidence/device-platform.txt
+          grep -Eq 'platform[[:space:]]+IOSSIMULATOR$' evidence/simulator-platform.txt
+          wrong_exit=0
+          link iphonesimulator arm64-apple-ios17.0-simulator iphoneos wrong > evidence/wrong-platform.log 2>&1 || wrong_exit=$?
+          cat evidence/wrong-platform.log
+          printf 'wrong_platform_link_exit=%s\n' "$wrong_exit" | tee evidence/outcome.txt
+          test "$wrong_exit" -ne 0
+          grep -Ei 'platform|built for|building for' evidence/wrong-platform.log
+      - name: Save linker diagnostics only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-library-consumer-link
+          path: evidence/
+          retention-days: 3
+
