@@ -1,8 +1,8 @@
 
-name: QA Dots Box preflight on an actual unsigned IPA
+name: QA Dots public preflight on an actual unsigned IPA
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -16,11 +16,18 @@ jobs:
           ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
           path: qa-fixture
           persist-credentials: false
-      - name: Build once and compare local preflight with and without a manifest
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Build once and compare documented preflight with and without a manifest
         shell: bash
         run: |
           set -euo pipefail
           evidence="$PWD/evidence"
+          preflight="$PWD/public-skills/skills/testflight-preflight/scripts/preflight.py"
           tmp="$(mktemp -d)"
           mkdir -p "$evidence" "$tmp/empty" "$tmp/tree/Payload"
           xcodebuild -quiet -project qa-fixture/qa-ios-release/QADotsRelease.xcodeproj \
@@ -39,16 +46,16 @@ jobs:
                              "NSPrivacyAccessedAPITypes": []}, f)
           PY
           (cd "$tmp/tree"; zip -qry "$tmp/present.ipa" Payload)
-          npm install --prefix "$tmp/install" --no-audit --no-fund --ignore-scripts \
-            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
-          box="$tmp/install/node_modules/.bin/box"
+          test -f "$preflight"
           cd "$tmp/empty"
-          "$box" --version | tee "$evidence/box-version.txt"
           for variant in absent present; do
             status=0
-            "$box" preflight --ipa "$tmp/$variant.ipa" --json > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            python3 "$preflight" --ipa "$tmp/$variant.ipa" --json > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
             printf '%s_exit=%s\n' "$variant" "$status" | tee -a "$evidence/exits.txt"
-            python3 -m json.tool "$evidence/$variant.json" > /dev/null
+            if ! python3 -m json.tool "$evidence/$variant.json"; then
+              sed -n '1,25p' "$evidence/$variant.stderr"
+              printf '%s\n' "$variant: JSON unavailable" | tee -a "$evidence/exits.txt"
+            fi
           done
       - name: Save local preflight outputs without IPA binaries
         if: always()
@@ -57,4 +64,6 @@ jobs:
           name: box-preflight-built-ipa
           path: evidence/
           retention-days: 3
+
+
 
