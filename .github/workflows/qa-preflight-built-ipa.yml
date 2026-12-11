@@ -1,0 +1,69 @@
+
+name: QA Dots public preflight on an actual unsigned IPA
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  preflight:
+    if: github.head_ref == 'dots-qa-preflight-built-ipa' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Build once and compare documented preflight with and without a manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          preflight="$PWD/public-skills/skills/testflight-preflight/scripts/preflight.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/empty" "$tmp/tree/Payload"
+          xcodebuild -quiet -project qa-fixture/qa-ios-release/QADotsRelease.xcodeproj \
+            -scheme QADotsRelease -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$tmp/Derived" "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/tree/Payload/QADotsRelease.app"
+          ditto "$tmp/products/QADotsRelease.app" "$app"
+          test -x "$app/QADotsRelease"
+          test ! -e "$app/PrivacyInfo.xcprivacy"
+          (cd "$tmp/tree"; zip -qry "$tmp/absent.ipa" Payload)
+          python3 - "$app/PrivacyInfo.xcprivacy" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "wb") as f:
+              plistlib.dump({"NSPrivacyTracking": False, "NSPrivacyCollectedDataTypes": [],
+                             "NSPrivacyAccessedAPITypes": []}, f)
+          PY
+          (cd "$tmp/tree"; zip -qry "$tmp/present.ipa" Payload)
+          test -f "$preflight"
+          cd "$tmp/empty"
+          for variant in absent present; do
+            status=0
+            python3 "$preflight" --ipa "$tmp/$variant.ipa" --json > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s\n' "$variant" "$status" | tee -a "$evidence/exits.txt"
+            if ! python3 -m json.tool "$evidence/$variant.json"; then
+              sed -n '1,25p' "$evidence/$variant.stderr"
+              printf '%s\n' "$variant: JSON unavailable" | tee -a "$evidence/exits.txt"
+            fi
+          done
+      - name: Save local preflight outputs without IPA binaries
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-built-ipa
+          path: evidence/
+          retention-days: 3
+
+
+
