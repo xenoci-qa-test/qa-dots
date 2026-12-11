@@ -1,0 +1,72 @@
+
+name: QA Dots preserve diagnostics from a timed-out local command
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  timeout-evidence:
+    if: github.head_ref == 'dots-qa-local-timeout-evidence' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - id: limited
+        name: Time out a local synthetic process after two seconds
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+          root = Path("evidence")
+          program = ('import sys,time; print("qa-before-timeout", flush=True); '
+                     'print("qa-diagnostic", file=sys.stderr, flush=True); '
+                     'time.sleep(30); print("qa-after-timeout", flush=True)')
+          try:
+              subprocess.run([sys.executable, "-u", "-c", program], capture_output=True, timeout=2, check=True)
+          except subprocess.TimeoutExpired as error:
+              (root / "command.stdout").write_bytes(error.stdout or b"")
+              (root / "command.stderr").write_bytes(error.stderr or b"")
+              (root / "result.json").write_text(json.dumps({"reason": "timeout", "completed": False, "wrapper_exit": 124}))
+              sys.exit(124)
+          raise RuntimeError("The synthetic command unexpectedly completed")
+          PY
+      - name: Check partial evidence and the failed step outcome
+        if: always()
+        shell: bash
+        env:
+          LIMITED_OUTCOME: ${{ steps.limited.outcome }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          root = Path("evidence")
+          result = json.loads((root / "result.json").read_text())
+          out = (root / "command.stdout").read_bytes()
+          err = (root / "command.stderr").read_bytes()
+          verified = {"step_outcome": os.environ["LIMITED_OUTCOME"], "reason": result["reason"],
+                      "completed": result["completed"], "wrapper_exit": result["wrapper_exit"],
+                      "stdout_before_retained": b"qa-before-timeout" in out,
+                      "stderr_before_retained": b"qa-diagnostic" in err,
+                      "stdout_after_absent": b"qa-after-timeout" not in out}
+          print(json.dumps(verified))
+          assert verified == {"step_outcome": "failure", "reason": "timeout", "completed": False,
+                              "wrapper_exit": 124, "stdout_before_retained": True,
+                              "stderr_before_retained": True, "stdout_after_absent": True}
+          PY
+      - name: Save partial logs and outcome
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-local-timeout-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 3
+
