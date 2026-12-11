@@ -1,0 +1,24 @@
+name: QA Dots iOS smoke
+on:
+workflow_dispatch:
+
+permissions:
+contents: read
+
+jobs:
+ios-smoke:
+runs-on: xenoci-macos-latest
+timeout-minutes: 20
+steps:
+- uses: actions/checkout@v4
+- name: Build and test on an iPhone simulator
+shell: bash
+run: |
+set -euo pipefail
+xcodebuild -version
+xcodebuild -list -json > "$RUNNER_TEMP/qa-dots-schemes.json"
+xcrun simctl list devices available -j > "$RUNNER_TEMP/qa-dots-simulators.json"
+scheme="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("workspace",d.get("project",{})).get("schemes",[]); print(next(x for x in ("QADots","QADots-Package") if x in s))' "$RUNNER_TEMP/qa-dots-schemes.json")"
+device="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["devices"]; print(next(x["udid"] for k, xs in reversed(list(d.items())) if ".iOS-" in k for x in xs if x["name"].startswith("iPhone") and x.get("isAvailable")))' "$RUNNER_TEMP/qa-dots-simulators.json")"
+printf 'QA scheme=%s simulator=%s\n' "$scheme" "$device"
+xcodebuild test -scheme "$scheme" -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO
