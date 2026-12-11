@@ -1,0 +1,58 @@
+
+name: QA Dots Node 24 cache round trip
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cache-roundtrip:
+    if: github.head_ref == 'dots-qa-node24-cache' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    env:
+      CACHE_KEY: dots-qa-node24-cache-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check that the unique key starts with a miss
+        id: miss
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/dots-cache-qa
+          key: ${{ env.CACHE_KEY }}
+          lookup-only: true
+      - name: Prepare a tiny synthetic cache file
+        shell: bash
+        env:
+          INITIAL_HIT: ${{ steps.miss.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$INITIAL_HIT" != true
+          mkdir -p "$RUNNER_TEMP/dots-cache-qa"
+          printf 'qa cache payload\n캐시 검증\n' > "$RUNNER_TEMP/dots-cache-qa/result.txt"
+          shasum -a 256 "$RUNNER_TEMP/dots-cache-qa/result.txt"
+      - name: Save this run's cache
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/dots-cache-qa
+          key: ${{ env.CACHE_KEY }}
+      - name: Remove only the synthetic source file
+        shell: bash
+        run: rm "$RUNNER_TEMP/dots-cache-qa/result.txt"
+      - name: Restore the exact key
+        id: restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/dots-cache-qa
+          key: ${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: Verify exact hit and restored contents
+        shell: bash
+        env:
+          RESTORED_HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test "$RESTORED_HIT" = true
+          printf 'qa cache payload\n캐시 검증\n' | cmp - "$RUNNER_TEMP/dots-cache-qa/result.txt"
+          shasum -a 256 "$RUNNER_TEMP/dots-cache-qa/result.txt"
+          echo 'Exact cache hit and restored bytes verified.'
+
