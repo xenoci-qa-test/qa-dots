@@ -1,0 +1,79 @@
+
+name: QA Dots Git tree name collision check before checkout
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  git-tree-path-check:
+    if: github.head_ref == 'dots-qa-git-tree-path-check' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Scan names in isolated synthetic Git trees without checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/tree-path-checks.jsonl
+          import json
+          import subprocess
+          import tempfile
+          import unicodedata
+
+          nfc = unicodedata.normalize("NFC", "한글")
+          nfd = unicodedata.normalize("NFD", nfc)
+          cases = [
+              ("separate-folders", ["mobile/result.json", "desktop/result.json"], []),
+              ("case-files", ["Result.json", "result.json"], ["same-file-name"]),
+              ("unicode-folders", [nfc + "/result.json", nfd + "/result.json"], ["same-file-name"]),
+              ("file-vs-directory", ["Report", "report/result.json"], ["file-directory-overlap"]),
+          ]
+          with tempfile.TemporaryDirectory(prefix="qa-git-names-") as repo:
+              def git(*args, payload=None):
+                  return subprocess.run(["git", "-C", repo, *args], input=payload,
+                                        capture_output=True, check=True, timeout=10).stdout
+              git("init", "--quiet", "--template=")
+              blob = git("hash-object", "-w", "--stdin", payload=b"synthetic QA evidence").strip().decode()
+              def make_tree(tree):
+                  records = []
+                  for name, child in tree.items():
+                      header = "040000 tree " + make_tree(child) if isinstance(child, dict) else "100644 blob " + blob
+                      records.append((header + "\t" + name).encode() + b"\0")
+                  return git("mktree", "-z", payload=b"".join(records)).strip().decode()
+              def folded(path):
+                  return unicodedata.normalize("NFC", path.casefold())
+              for label, filenames, expected in cases:
+                  tree = {}
+                  for path in filenames:
+                      head, *rest = path.split("/")
+                      if rest:
+                          tree.setdefault(head, {})[rest[0]] = None
+                      else:
+                          tree[head] = None
+                  oid = make_tree(tree)
+                  paths = [p.decode() for p in git("ls-tree", "-r", "-z", "--name-only", oid).split(b"\0") if p]
+                  assert sorted(paths) == sorted(filenames), paths
+                  by_name = {}
+                  findings = set()
+                  for path in paths:
+                      key = folded(path)
+                      if key in by_name:
+                          findings.add("same-file-name")
+                      by_name[key] = path
+                  for key in by_name:
+                      parts = key.split("/")
+                      if any("/".join(parts[:depth]) in by_name for depth in range(1, len(parts))):
+                          findings.add("file-directory-overlap")
+                  print(json.dumps({"case": label, "files_seen": len(paths), "findings": sorted(findings)}))
+                  assert sorted(findings) == expected, (label, findings)
+          PY
+      - name: Save tree path diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-git-tree-path-checks
+          path: evidence/
+          retention-days: 3
+
