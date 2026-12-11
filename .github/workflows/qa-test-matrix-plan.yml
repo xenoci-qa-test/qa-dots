@@ -1,0 +1,53 @@
+
+name: QA Dots multi-device test preview validation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  matrix-preview:
+    if: github.head_ref == 'dots-qa-test-matrix-plan' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f59c3ae311f0214e9836bd26182f7f504fc53583
+          persist-credentials: false
+          path: qa-fixture
+      - name: Validate test matrix options locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p matrix-evidence "$s"/{home,tmp,config,npm,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          cp -R qa-fixture/Package.swift qa-fixture/Sources qa-fixture/Tests "$s/project/"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          pair = ["--devices", "iPhone 17 Pro Max,iPad (A16)"]
+          for label, args in [("valid", pair), ("conflict-device", pair + ["--device", "iPhone 17"]), ("conflict-screenshot", pair + ["--screenshot", "screen.png"]), ("too-many", ["--devices", "iPhone 17,iPhone 17 Pro,iPhone 17 Pro Max,iPhone 17e,iPhone Air,iPad (A16),iPad mini (A17 Pro)"])]:
+              p = subprocess.run(["node", str(cli), "test", "--dry-run", "--json", "--only-testing", "QADotsTests/CounterTests/testStartsAtZeroAndCountsTwoTaps", *args], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=20)
+              out = p.stdout.replace(str(s), "<qa-tmp>")
+              err = p.stderr.replace(str(s), "<qa-tmp>")
+              pathlib.Path("matrix-evidence", label + ".txt").write_text(out + "\nSTDERR:\n" + err)
+              try:
+                  data = json.loads(out)
+              except ValueError:
+                  data = {}
+              plan = data.get("plan") or {}
+              print(json.dumps({"case": label, "exit": p.returncode, "ok": data.get("ok"), "target": plan.get("simulator"), "tests": plan.get("tests"), "warnings": plan.get("warnings"), "error": str(data.get("error") or err.strip())[:600]}))
+          PY
+      - name: Save matrix preview diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-test-matrix-plan
+          path: matrix-evidence/
+          retention-days: 3
+
