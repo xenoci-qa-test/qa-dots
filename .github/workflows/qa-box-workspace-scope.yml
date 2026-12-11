@@ -1,0 +1,90 @@
+
+name: QA Dots Box CLI workspace member scope
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  workspace-scope:
+    if: github.head_ref == 'dots-qa-box-workspace-scope' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare Box automatic and explicit workspace plans
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/QACustomer.xcworkspace"
+          make_project() {
+            local dir="$1" name="$2" scheme="$3"
+            mkdir -p "$dir/Sources"
+            cat > "$dir/project.yml" <<YAML
+          name: $name
+          targets:
+            $name:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.$name
+                  GENERATE_INFOPLIST_FILE: YES
+          schemes:
+            $scheme:
+              build:
+                targets:
+                  $name: all
+          YAML
+            printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$dir/Sources/App.swift"
+            (cd "$dir"; xcodegen generate)
+          }
+          make_project "$tmp/앱 소스" QAMobile QAMobileCI > "$evidence/mobile-generate.log" 2>&1
+          make_project "$tmp/Archived Example" QACustomer QAArchivedSample > "$evidence/sample-generate.log" 2>&1
+          cat > "$tmp/QACustomer.xcworkspace/contents.xcworkspacedata" <<'XML'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <Workspace version="1.0">
+             <FileRef location="group:앱 소스/QAMobile.xcodeproj"/>
+          </Workspace>
+          XML
+          xcodebuild -workspace "$tmp/QACustomer.xcworkspace" -list -json \
+            > "$evidence/xcode-workspace.json" 2> "$evidence/xcode-workspace.stderr"
+          mkdir -p "$tmp/home"
+          npm install --prefix "$tmp/cli-install" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          mkdir -p "$tmp/repo"
+          mv "$tmp/QACustomer.xcworkspace" "$tmp/앱 소스" "$tmp/Archived Example" "$tmp/repo/"
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/box-workspace-comparison.jsonl"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          cases = [("auto", []), ("workspace", ["--workspace", "QACustomer.xcworkspace"]),
+                   ("correct-scheme", ["--workspace", "QACustomer.xcworkspace", "--scheme", "QAMobileCI"]),
+                   ("outside-scheme", ["--workspace", "QACustomer.xcworkspace", "--scheme", "QAArchivedSample"])]
+          for case, flags in cases:
+              p = subprocess.run([str(tmp / "cli-install/node_modules/.bin/box"), "build", "--dry-run", "--json", *flags],
+                  cwd=tmp / "repo", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                  env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
+              (evidence / f"{case}.stdout").write_text(p.stdout)
+              (evidence / f"{case}.stderr").write_text(p.stderr)
+              try:
+                  reply = json.loads(p.stdout)
+              except ValueError:
+                  reply = {}
+              plan = reply.get("plan") or {}
+              print(json.dumps({"case": case, "exit": p.returncode, "ok": reply.get("ok"),
+                  "project": plan.get("project"), "scheme": plan.get("scheme"), "target": plan.get("target"),
+                  "warnings": plan.get("warnings"), "blocker": plan.get("blocker"), "error": reply.get("error")}, ensure_ascii=False))
+          PY
+      - name: Save workspace and dry-run comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-workspace-member-scope
+          path: evidence/
+          retention-days: 3
+
+
+
