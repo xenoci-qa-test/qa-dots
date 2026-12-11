@@ -1,0 +1,69 @@
+
+name: QA Dots Box preflight native macOS vs iOS
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  preflight-platform:
+    if: github.head_ref == 'dots-qa-box-preflight-platform' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare platform-specific advice without remote calls
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/preflight-platforms.jsonl"
+          import json, os, pathlib, re, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          for platform, minimum, sdk in [("iOS", "17.0", "iphoneos"), ("macOS", "14.0", "macosx")]:
+              work = tmp / platform
+              (work / "Sources").mkdir(parents=True)
+              (work / "Sources/App.swift").write_text('import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n')
+              (work / "project.yml").write_text(f"""name: QAPreflightPlatform
+          targets:
+            QAPreflightPlatform:
+              type: application
+              platform: {platform}
+              deploymentTarget: '{minimum}'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.preflightplatform
+          """)
+              gen = subprocess.run(["xcodegen", "generate"], cwd=work, capture_output=True, text=True, timeout=15)
+              (evidence / f"{platform}-generate.log").write_text(gen.stdout + gen.stderr)
+              gen.check_returncode()
+              settings = (work / "QAPreflightPlatform.xcodeproj/project.pbxproj").read_text()
+              assert re.search(r"SDKROOT\s*=\s*"+sdk+r"\s*;", settings)
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "preflight", "--path", str(work), "--json"],
+                                 cwd=tmp / "empty",
+                                 env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                                      "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"},
+                                 text=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+              (evidence / f"{platform}.stdout").write_text(p.stdout)
+              (evidence / f"{platform}.stderr").write_text(p.stderr)
+              try:
+                  data = json.loads(p.stdout)
+              except ValueError:
+                  data = {}
+              print(json.dumps({"project": platform, "sdkroot": sdk, "exit": p.returncode,
+                                "platform": data.get("platform"), "blocking": data.get("blocking"),
+                                "findings": data.get("findings"), "error": data.get("error")}))
+          PY
+      - name: Save local platform report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-ios-vs-macos
+          path: evidence/
+          retention-days: 3
+
