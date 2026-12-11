@@ -1,0 +1,73 @@
+
+
+name: QA Dots Box landscape minimum Xcode version
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  orientation-xcode-min:
+    if: github.head_ref == 'dots-qa-box-orientation-xcode-min' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare documented rotation requirement and Xcode pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          ditto "$PWD/qa-fixture/qa-ios-release" "$tmp/project"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          root = tmp / "project"
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          cli = str(tmp / "cli/node_modules/.bin/box")
+          help_result = subprocess.run([cli, "test", "--help"], cwd=root, env=env, capture_output=True, text=True, timeout=15, check=True)
+          (out / "test-help.txt").write_text(help_result.stdout, encoding="utf-8")
+          orientation_help = [line.strip() for line in help_result.stdout.splitlines() if "--orientation " in line]
+          cases = [
+              ("portrait-26-6", "portrait", "26.6"),
+              ("landscape-26-6", "landscape", "26.6"),
+              ("landscape-27-0", "landscape", "27.0"),
+              ("landscape-27-1", "landscape", "27.1"),
+              ("landscape-default", "landscape", None),
+          ]
+          for case, orientation, version in cases:
+              flags = ["--orientation", orientation] + (["--xcode", version] if version else [])
+              p = subprocess.run([cli, "test", "--json", "--dry-run", *flags],
+                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{case}.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{case}.stderr").write_text(p.stderr, encoding="utf-8")
+              try:
+                  data = json.loads(p.stdout)
+              except ValueError:
+                  data = {}
+              plan = data.get("plan") or {}
+              print(json.dumps({"case": case, "input": flags, "orientation_help": orientation_help, "exit": p.returncode, "ok": data.get("ok"),
+                                "xcode": plan.get("xcode"), "warnings": plan.get("warnings"),
+                                "blocker": plan.get("blocker"), "error": data.get("error"),
+                                "stderr": p.stderr[:350]}))
+          PY
+      - name: Save local orientation diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-orientation-xcode-min-diagnostics
+          path: evidence/
+          retention-days: 3
+
