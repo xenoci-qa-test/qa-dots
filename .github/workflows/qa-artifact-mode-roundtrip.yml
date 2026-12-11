@@ -1,0 +1,66 @@
+
+name: QA Dots executable mode through raw and tar artifacts
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-artifact-mode-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Prepare the same executable fixture in two forms
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p raw packed
+          printf '#!/bin/sh\nexit 0\n' > raw/fixture.sh
+          chmod 0755 raw/fixture.sh
+          tar -cf packed/fixture.tar -C raw fixture.sh
+      - name: Upload the unwrapped file
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-mode-raw
+          path: raw/fixture.sh
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload the tarred file
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-mode-tar
+          path: packed/fixture.tar
+          if-no-files-found: error
+          retention-days: 3
+  compare:
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Download both forms into separate directories
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: qa-mode-*
+          path: incoming
+          merge-multiple: false
+      - name: Verify the bytes and permissions without invoking the fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p unpacked
+          tar -xf incoming/qa-mode-tar/fixture.tar -C unpacked
+          python3 - <<'PY'
+          import json
+          import stat
+          from pathlib import Path
+          raw = Path("incoming/qa-mode-raw/fixture.sh")
+          packed = Path("unpacked/fixture.sh")
+          expected = b"#!/bin/sh\nexit 0\n"
+          direct_mode = stat.S_IMODE(raw.stat().st_mode)
+          tar_mode = stat.S_IMODE(packed.stat().st_mode)
+          same_bytes = raw.read_bytes() == packed.read_bytes() == expected
+          print(json.dumps({"same_bytes": same_bytes, "direct_mode": oct(direct_mode), "tar_mode": oct(tar_mode)}))
+          assert same_bytes and direct_mode == 0o644 and tar_mode == 0o755
+          PY
+
