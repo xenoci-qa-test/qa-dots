@@ -1,0 +1,37 @@
+
+name: QA Dots public host connectivity through runner proxy
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-runner-egress' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare public HTTP response and proxy CONNECT status
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p egress-evidence
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          targets = {"npm-registry": "https://registry.npmjs.org/@xenoci%2fbox/latest", "box-setup": "https://xenobox.dev/setup", "box-api": "https://api.xenobox.dev/api", "box-docs": "https://docs.xenobox.dev/quickstart"}
+          rows = []
+          for label, url in targets.items():
+              p = subprocess.run(["curl", "-q", "--silent", "--output", "/dev/null", "--proto", "=https", "--max-time", "10", "--write-out", "%{http_connect} %{http_code}", url], capture_output=True, text=True, timeout=12)
+              values = p.stdout.strip().split()
+              row = {"target": label, "curl_exit": p.returncode, "proxy_connect": values[0] if len(values) == 2 else None, "http_status": values[1] if len(values) == 2 else None}
+              rows.append(row)
+              print(json.dumps(row))
+          pathlib.Path("egress-evidence/summary.json").write_text(json.dumps(rows, indent=2))
+          PY
+      - name: Save only public status numbers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-runner-egress
+          path: egress-evidence/summary.json
+          retention-days: 3
+
