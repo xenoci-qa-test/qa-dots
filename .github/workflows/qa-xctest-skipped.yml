@@ -1,0 +1,47 @@
+
+name: QA Dots XCTest skipped versus passed results
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  counts:
+    if: github.head_ref == 'dots-qa-xctest-skipped' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f59c3ae311f0214e9836bd26182f7f504fc53583
+          path: qa-known-package
+          persist-credentials: false
+      - name: Run one passing and one deliberately skipped XCTest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p test-evidence
+          cp -R qa-known-package/Package.swift qa-known-package/Sources qa-skip-diagnostic/
+          swift test --package-path qa-skip-diagnostic --xunit-output "$PWD/test-evidence/report.xml" 2>&1 | tee test-evidence/swift-test.log
+          python3 - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          root = ET.parse("test-evidence/report.xml").getroot()
+          entries = []
+          for x in root.iter("testcase"):
+              kind = "skip" if x.find("skipped") is not None else "fail" if (x.find("failure") is not None or x.find("error") is not None) else "pass"
+              entries.append({"test": x.get("name"), "outcome": kind})
+          report = {"root_attributes": root.attrib, "tests": entries}
+          pathlib.Path("test-evidence/counts.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save XCTest logs and xUnit report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-xctest-skipped
+          path: test-evidence/
+          retention-days: 3
+
