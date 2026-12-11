@@ -1,0 +1,77 @@
+
+name: QA Dots Box test simulator validation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcode-pin:
+    if: github.head_ref == 'dots-qa-box-test-device-validation' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare box test simulator and runtime input validation offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          fixture="$PWD/qa-fixture/qa-ios-release"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$fixture" "$evidence" <<'PY' | tee "$evidence/test-device-comparison.jsonl"
+          import json, os, pathlib, shutil, subprocess, sys
+          tmp, fixture, evidence = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                 "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          help_result = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "test", "--help"],
+                                       cwd=fixture, env=env, capture_output=True, text=True, timeout=12)
+          (evidence / "test-help.txt").write_text(help_result.stdout + help_result.stderr)
+          print(json.dumps({"case": "help", "exit": help_result.returncode,
+                            "options": [line.strip() for line in help_result.stdout.splitlines()
+                                        if "--device" in line or "--runtime" in line]}))
+          cases = [("default", []), ("known-name", ["--device", "iPhone 17"]),
+                   ("unknown-name", ["--device", "QA nonexistent simulator"]),
+                   ("blank-name", ["--device", " "]),
+                   ("invalid-runtime", ["--runtime", "not-a-version"])]
+          for label, flags in cases:
+              work = tmp / label
+              shutil.copytree(fixture, work)
+              setting = work / ".box.toml"
+              if setting.exists(): setting.unlink()
+              try:
+                  p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "test", "--dry-run", "--json", *flags],
+                                     cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12)
+              except subprocess.TimeoutExpired:
+                  print(json.dumps({"case": label, "timeout": True}))
+                  continue
+              (evidence / f"{label}.stdout").write_text(p.stdout)
+              (evidence / f"{label}.stderr").write_text(p.stderr)
+              try:
+                  reply = json.loads(p.stdout)
+              except ValueError:
+                  reply = {}
+              plan = reply.get("plan") or {}
+              print(json.dumps({"case": label, "exit": p.returncode, "ok": reply.get("ok"),
+                    "simulator": plan.get("simulator"), "runtime": plan.get("runtime"), "warnings": plan.get("warnings"),
+                    "blocker": plan.get("blocker"), "error": reply.get("error"), "stderr": p.stderr[:280]}))
+          PY
+      - name: Save dry-run parameter comparisons
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-test-device-validation
+          path: evidence/
+          retention-days: 3
+
+
+
+
+
