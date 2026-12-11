@@ -2,7 +2,7 @@
 name: QA Dots Unicode and space paths
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -18,7 +18,9 @@ jobs:
           set -euo pipefail
           project="모바일 실험/QA Dots Package"
           out="$RUNNER_TEMP/qa-unicode-path"
-          mkdir -p "$out"
+          mkdir -p "$out" "$project"
+          cp Package.swift "$project/"
+          cp -R Sources Tests "$project/"
           test -f "$project/Package.swift"
           printf 'Package path: %s\n' "$project"
           swift test --package-path "$project" 2>&1 | tee "$out/한글 테스트 결과.log"
