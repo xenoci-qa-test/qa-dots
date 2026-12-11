@@ -1,0 +1,58 @@
+
+name: QA Dots mixed XCTest and Swift Testing reports
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-mixed-test-frameworks' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f59c3ae311f0214e9836bd26182f7f504fc53583
+          path: qa-known-package
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4947cf666af520b35733629c2ffd1aee3f98d27c
+          path: qa-xctest-base
+          persist-credentials: false
+      - name: Run both test libraries in parallel and inspect every xUnit file
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p mixed-evidence
+          cp -R qa-known-package/Package.swift qa-known-package/Sources qa-mixed-diagnostic/
+          cp qa-xctest-base/qa-skip-diagnostic/Tests/QADotsTests/CounterTests.swift qa-mixed-diagnostic/Tests/QADotsTests/
+          swift test --parallel --num-workers 2 --package-path qa-mixed-diagnostic --xunit-output "$PWD/mixed-evidence/report.xml" 2>&1 | tee mixed-evidence/swift-test.log
+          python3 - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          out = pathlib.Path("mixed-evidence")
+          log = (out/"swift-test.log").read_text()
+          reports = []
+          for path in sorted(out.glob("report*.xml")):
+              root = ET.parse(path).getroot()
+              cases = []
+              for item in root.iter("testcase"):
+                  outcome = "skipped" if item.find("skipped") is not None else "failed" if item.find("failure") is not None or item.find("error") is not None else "passed"
+                  cases.append({"name": item.get("name"), "outcome": outcome})
+              reports.append({"file": path.name, "cases": cases})
+          report = {"xctest_log_mentions_pass": "testCounterStartsAtZero" in log, "swift_testing_log_mentions_test": "swiftTestingCounterStartsAtZero" in log, "xunit_reports": reports}
+          (out/"summary.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save both test outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-mixed-test-frameworks
+          path: mixed-evidence/
+          retention-days: 3
+
