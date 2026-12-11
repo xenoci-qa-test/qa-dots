@@ -1,0 +1,72 @@
+
+name: QA Dots visionOS RealityKit sample
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  visionos-build:
+    if: github.head_ref == 'dots-qa-visionos-realitykit' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Build an unsigned visionOS SwiftUI and RealityKit app
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          xcodebuild -showsdks | tee "$evidence/sdk-catalog.txt"
+          xcrun --sdk xros --show-sdk-version 2>&1 | tee "$evidence/visionos-sdk.txt"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QARealityApp
+          targets:
+            QARealityApp:
+              type: application
+              platform: visionOS
+              deploymentTarget: '2.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.realityfixture
+                  GENERATE_INFOPLIST_FILE: YES
+                  TARGETED_DEVICE_FAMILY: 7
+          YAML
+          cat > "$tmp/Sources/QARealityApp.swift" <<'SWIFT'
+          import SwiftUI
+          import RealityKit
+          @main struct QARealityApp: App {
+              var body: some SwiftUI.Scene {
+                  WindowGroup {
+                      RealityView { content in
+                          let cube = ModelEntity(mesh: .generateBox(size: 0.08),
+                              materials: [SimpleMaterial(color: .orange, isMetallic: false)])
+                          content.add(cube)
+                      }
+                  }
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QARealityApp.xcodeproj -target QARealityApp \
+            -configuration Release -sdk xros "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/products/QARealityApp.app"
+          test -x "$app/QARealityApp"
+          xcrun vtool -show-build "$app/QARealityApp" | tee "$evidence/platform.txt"
+          grep -Eq 'platform[[:space:]]+(XROS|VISIONOS)$' "$evidence/platform.txt"
+          plutil -extract UIDeviceFamily.0 raw -o - "$app/Info.plist" | tee "$evidence/device-family.txt"
+          grep -qx '7' "$evidence/device-family.txt"
+      - name: Save visionOS SDK and binary metadata
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: visionos-realitykit-build
+          path: evidence/
+          retention-days: 3
+
+
+
