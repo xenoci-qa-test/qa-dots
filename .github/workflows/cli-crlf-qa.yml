@@ -1,0 +1,60 @@
+
+name: QA Dots CLI Windows CRLF preview
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-crlf:
+    if: github.head_ref == 'dots-qa-cli-crlf' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare CRLF and LF in preview without running scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-crlf"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          cp -R qa-ios-release/. "$s/project/"
+          git -C "$s/project" init -q
+          mkdir -p "$s/project/.box"
+          printf '#!/bin/bash\r\necho synthetic-qa-setup\r\n' > "$s/project/.box/setup"
+          printf 'synthetic non-script file\r\n' > "$s/project/note.txt"
+          chmod +x "$s/project/.box/setup"
+          boxqa() {
+            env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$s/npm/node_modules/@xenoci/box/bin/box.js" "$@"
+          }
+          check() {
+            label="$1"
+            code=0
+            boxqa build --path "$s/project" --dry-run --json > "$s/out/$label.json" 2> "$s/out/$label.stderr" || code=$?
+            printf '\n[QA] %s exit=%s\n' "$label" "$code"
+            python3 - "$s/out/$label.json" <<'PY'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1])
+          try:
+              obj=json.loads(p.read_text())
+          except ValueError:
+              print("not JSON:", p.read_text()[:200])
+          else:
+              print(json.dumps({"ok": obj.get("ok"), "crlf": obj.get("crlf"), "warnings": obj.get("plan", {}).get("warnings"), "prepare": obj.get("plan", {}).get("prepare")}, ensure_ascii=False))
+          PY
+          }
+          check crlf-setup
+          printf '#!/bin/bash\necho synthetic-qa-setup\n' > "$s/project/.box/setup"
+          check lf-setup
+      - name: Publish preview transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-crlf-transcripts
+          path: ${{ runner.temp }}/qa-cli-crlf/out/
+          if-no-files-found: warn
+          retention-days: 3
+
