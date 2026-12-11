@@ -1,0 +1,109 @@
+
+name: QA Dots unsigned iOS WidgetKit package
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  widget-package:
+    if: github.head_ref == 'dots-qa-ios-widget-embed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Build host and widget and verify the extension is embedded
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Host" "$tmp/Widget"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAWidgetApp
+          targets:
+            QAWidgetApp:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Host]
+              dependencies:
+                - target: QAWidgetExtension
+                  embed: true
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.widgetfixture
+                  GENERATE_INFOPLIST_FILE: YES
+            QAWidgetExtension:
+              type: app-extension
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Widget]
+              info:
+                path: Widget/Info.plist
+                properties:
+                  NSExtension:
+                    NSExtensionPointIdentifier: com.apple.widgetkit-extension
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.widgetfixture.status
+                  APPLICATION_EXTENSION_API_ONLY: YES
+          schemes:
+            QAWidgetApp:
+              build:
+                targets:
+                  QAWidgetApp: all
+          YAML
+          cat > "$tmp/Host/QAWidgetApp.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAWidgetApp: App {
+              var body: some Scene { WindowGroup { Text("QA Widget Host") } }
+          }
+          SWIFT
+          cat > "$tmp/Widget/QAWidget.swift" <<'SWIFT'
+          import Foundation
+          import SwiftUI
+          import WidgetKit
+          struct Entry: TimelineEntry { let date: Date }
+          struct Provider: TimelineProvider {
+              func placeholder(in context: Context) -> Entry { Entry(date: Date()) }
+              func getSnapshot(in context: Context, completion: @escaping (Entry) -> Void) {
+                  completion(Entry(date: Date()))
+              }
+              func getTimeline(in context: Context, completion: @escaping (Timeline<Entry>) -> Void) {
+                  completion(Timeline(entries: [Entry(date: Date())], policy: .never))
+              }
+          }
+          @main struct QAWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "QAWidget", provider: Provider()) { _ in
+                      Text("QA widget").containerBackground(for: .widget) { Color.blue }
+                  }
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QAWidgetApp.xcodeproj -scheme QAWidgetApp \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$tmp/Derived" "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/products/QAWidgetApp.app"
+          widget="$app/PlugIns/QAWidgetExtension.appex"
+          test -x "$app/QAWidgetApp"
+          test -x "$widget/QAWidgetExtension"
+          plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist" | tee "$evidence/host-id.txt"
+          plutil -extract CFBundleIdentifier raw -o - "$widget/Info.plist" | tee "$evidence/widget-id.txt"
+          plutil -extract NSExtension.NSExtensionPointIdentifier raw -o - "$widget/Info.plist" | tee "$evidence/extension-point.txt"
+          grep -Fxq 'dev.xenobox.qa.widgetfixture.status' "$evidence/widget-id.txt"
+          grep -Fxq 'com.apple.widgetkit-extension' "$evidence/extension-point.txt"
+          xcrun vtool -show-build "$widget/QAWidgetExtension" | tee "$evidence/widget-platform.txt"
+          grep -Eq 'platform[[:space:]]+IOS$' "$evidence/widget-platform.txt"
+          echo 'Widget executable and metadata verified inside the host app.'
+      - name: Save bundle metadata and build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-widget-extension-embedding
+          path: evidence/
+          retention-days: 3
+
