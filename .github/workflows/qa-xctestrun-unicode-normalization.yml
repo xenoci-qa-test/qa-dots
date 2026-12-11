@@ -1,0 +1,122 @@
+
+name: QA Dots XCTest Unicode bytes and normalization
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  runtime-unicode:
+    if: github.head_ref == 'dots-qa-xctestrun-unicode-normalization' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare Unicode scalars and exported text bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testRuntimeSetting() {
+                  let value = ProcessInfo.processInfo.environment["QA_RUNTIME_MODE"] ?? "unset"
+                  XCTAssertTrue(["unset", "한글 모드 A", "mode B"].contains(value))
+                  let attached = XCTAttachment(data: Data(("QA fixture: " + value).utf8),
+                                               uniformTypeIdentifier: "public.plain-text")
+                  attached.name = "qa-runtime-mode"
+                  attached.lifetime = .keepAlways
+                  add(attached)
+                  let scalars = value.unicodeScalars.map { String(format: "%04X", $0.value) }.joined(separator: " ")
+                  let scalarAttachment = XCTAttachment(data: Data(("QA scalars: " + scalars).utf8),
+                                                        uniformTypeIdentifier: "public.plain-text")
+                  scalarAttachment.name = "qa-runtime-mode-scalars"
+                  scalarAttachment.lifetime = .keepAlways
+                  add(scalarAttachment)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build.log" 2>&1
+          manifest="$(find "$tmp/Derived/Build/Products" -name '*.xctestrun' -print | sed -n '1p')"
+          test -f "$manifest"
+          shasum -a 256 "$manifest" | awk '{print $1}' > "$evidence/before.sha"
+          for case in unset korean other; do
+            (
+              unset QA_RUNTIME_MODE TEST_RUNNER_QA_RUNTIME_MODE
+              case "$case" in
+                korean) export TEST_RUNNER_QA_RUNTIME_MODE="한글 모드 A" ;;
+                other) export TEST_RUNNER_QA_RUNTIME_MODE="mode B" ;;
+              esac
+              xcodebuild -quiet -xctestrun "$manifest" -destination 'platform=macOS,arch=arm64' \
+                -parallel-testing-enabled NO -resultBundlePath "$tmp/$case.xcresult" \
+                CODE_SIGNING_ALLOWED=NO test-without-building
+            ) > "$evidence/$case-xcode.log" 2>&1
+            xcrun xcresulttool get test-results summary --path "$tmp/$case.xcresult" > "$evidence/$case-summary.json"
+            mkdir -p "$evidence/$case-attachments"
+            xcrun xcresulttool export attachments --path "$tmp/$case.xcresult" \
+              --output-path "$evidence/$case-attachments" > "$evidence/$case-export.log"
+          done
+          shasum -a 256 "$manifest" | awk '{print $1}' > "$evidence/after.sha"
+          cmp "$evidence/before.sha" "$evidence/after.sha"
+          python3 - "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import sys
+          import unicodedata
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for case, value in [("unset", "unset"), ("korean", "한글 모드 A"), ("other", "mode B")]:
+              summary = json.loads((root / f"{case}-summary.json").read_text())
+              assert summary["passedTests"] == 1 and summary["failedTests"] == 0, summary
+              strings = []
+              for path in (root / f"{case}-attachments").rglob("*"):
+                  if path.is_file():
+                      strings.append(path.read_bytes().decode("utf-8-sig", errors="replace"))
+              raw = [s.split("QA fixture: ", 1)[1] for s in strings if "QA fixture: " in s]
+              scalar_records = [s.split("QA scalars: ", 1)[1] for s in strings if "QA scalars: " in s]
+              expected_scalars = " ".join(f"{ord(ch):04X}" for ch in value)
+              same_bytes = any(s.encode("utf-8") == value.encode("utf-8") for s in raw)
+              same_nfc = any(unicodedata.normalize("NFC", s) == unicodedata.normalize("NFC", value) for s in raw)
+              print(json.dumps({"case": case, "passed_tests": summary["passedTests"],
+                                "expected_scalars": expected_scalars, "process_scalars": scalar_records,
+                                "exported_utf8_hex": [s.encode("utf-8").hex() for s in raw],
+                                "same_utf8": same_bytes, "same_nfc": same_nfc}, ensure_ascii=True))
+              if case != "korean":
+                  assert same_bytes and expected_scalars in scalar_records, case
+          PY
+      - name: Upload synthetic runtime-setting evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xctestrun-unicode-normalization-evidence
+          path: evidence/
+          retention-days: 3
+
