@@ -1,0 +1,82 @@
+
+name: QA Dots Box build configuration validation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  build-configuration:
+    if: github.head_ref == 'dots-qa-box-build-configuration' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare custom and missing configurations against Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project/Sources" "$tmp/home"
+          cat > "$tmp/project/project.yml" <<'YAML'
+          name: QAConfig
+          configs:
+            Debug: debug
+            Release: release
+            QA Internal: release
+          targets:
+            QAConfig:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.configuration
+          schemes:
+            QAConfig:
+              build:
+                targets:
+                  QAConfig: all
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/project/Sources/App.swift"
+          (cd "$tmp/project"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          xcodebuild -project "$tmp/project/QAConfig.xcodeproj" -list -json > "$evidence/xcode-list.json"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          catalog = json.loads((out / "xcode-list.json").read_text())["project"]["configurations"]
+          assert set(catalog) == {"Debug", "Release", "QA Internal"}, catalog
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          for case, selection in [("default", None), ("custom", "QA Internal"), ("typo", "QA Internl")]:
+              flags = [] if selection is None else ["--configuration", selection]
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json",
+                                  "--scheme", "QAConfig", *flags], cwd=tmp / "project", env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{case}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{case}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              try:
+                  data = json.loads(p.stdout)
+              except ValueError:
+                  data = {}
+              plan = data.get("plan") or {}
+              print(json.dumps({"case": case, "requested": selection, "xcode_configurations": catalog, "exit": p.returncode,
+                                "ok": data.get("ok"), "configuration": plan.get("configuration"),
+                                "warnings": plan.get("warnings"), "blocker": plan.get("blocker"),
+                                "error": data.get("error"), "stderr": p.stderr[:250]}))
+          PY
+      - name: Save local preview diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-build-configuration-diagnostics
+          path: evidence/
+          retention-days: 3
+
