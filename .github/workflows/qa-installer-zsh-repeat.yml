@@ -1,0 +1,58 @@
+
+name: QA Dots default installer zsh profile repeat
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.head_ref == 'dots-qa-installer-zsh-repeat' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Test whether repeat install duplicates zsh PATH setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p installer-evidence "$s"/{home,tmp,config}
+          curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 15 --max-filesize 250000 -A 'XenoBox-QA-Dots/1' https://xenobox.dev/install.sh -o "$s/installer.sh"
+          python3 - "$s" <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          script = s/"installer.sh"
+          expected = "c1fb516765f9e13c4d83e991c6d17421be817302b364ef4705f7939aebd896d3"
+          base = "/usr/bin:/bin:/usr/sbin:/sbin"
+          home = s/"home"
+          dest = home/".local/bin"
+          rcfile = home/".zshrc"
+          original = "# prior user setting for QA\n"
+          rcfile.write_text(original)
+          report = {"matches_reviewed_installer": hashlib.sha256(script.read_bytes()).hexdigest() == expected}
+          if report["matches_reviewed_installer"]:
+              clean = {"PATH": base, "HOME": str(home), "TMPDIR": str(s/"tmp"), "SHELL": "/bin/zsh", "XDG_CONFIG_HOME": str(s/"config"), "BOX_INSTALL_DIR": str(dest), "BOX_VERSION": "0.2.13", "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+              for key in ("HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"):
+                  if key in os.environ: clean[key] = os.environ[key]
+              actual_line = 'export PATH="'+str(dest)+':$PATH"'
+              checks = []
+              for passno in (1,2):
+                  try:
+                      p = subprocess.run(["/bin/sh", str(script)], env=clean, cwd=s, capture_output=True, text=True, timeout=45)
+                      code, msg = p.returncode, p.stdout
+                  except subprocess.TimeoutExpired:
+                      code, msg = 124, ""
+                  text = rcfile.read_text()
+                  checks.append({"pass": passno, "exit": code, "preserved_old_marker": original in text, "path_line_count": text.splitlines().count(actual_line), "tells_new_terminal": "new terminals have box" in msg, "prints_manual_export_instruction": "add it to PATH:" in msg, "default_path_resolves_box": shutil.which("box", path=base) is not None})
+              report["passes"] = checks
+          pathlib.Path("installer-evidence/result.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Publish only sanitized installation results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-installer-zsh-repeat
+          path: installer-evidence/
+          retention-days: 3
+
