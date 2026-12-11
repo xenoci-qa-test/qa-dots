@@ -1,0 +1,66 @@
+
+name: QA Dots UTF-8 archive name reader comparison
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  zip-reader-compat:
+    if: github.head_ref == 'dots-qa-zip-reader-compat' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare portable ZIP readers on a self-generated archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/readers.jsonl
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import unicodedata
+          import zipfile
+
+          def nfc(value):
+              return unicodedata.normalize("NFC", value)
+
+          with tempfile.TemporaryDirectory(prefix="qa-zip-readers-") as tmp:
+              root = pathlib.Path(tmp)
+              source = root / "bundle"
+              source.mkdir()
+              label = nfc("한글 결과.txt")
+              entry = source / label
+              entry.write_text("synthetic QA evidence", encoding="utf-8")
+              expected = "bundle/" + label
+              ditto_zip, portable_zip = root / "ditto.zip", root / "portable.zip"
+              subprocess.run(["ditto", "-c", "-k", "--keepParent", str(source), str(ditto_zip)],
+                             capture_output=True, check=True, timeout=20)
+              with zipfile.ZipFile(portable_zip, "w") as writer:
+                  writer.write(entry, expected)
+              for format_name, archive in (("ditto", ditto_zip), ("portable", portable_zip)):
+                  with zipfile.ZipFile(archive) as reader:
+                      python_names = [f.filename for f in reader.infolist() if not f.is_dir()]
+                  modes = [("python", 0, python_names)]
+                  for tool, command in [("unzip", ["unzip", "-Z1"]), ("tar", ["tar", "-tf"])]:
+                      env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
+                      p = subprocess.run([*command, str(archive)], capture_output=True, env=env, timeout=15)
+                      modes.append((tool, p.returncode, p.stdout.decode("utf-8", errors="backslashreplace").splitlines()))
+                  for tool, exit_code, names in modes:
+                      match = any(nfc(name) == expected for name in names)
+                      print(json.dumps({"case": format_name, "reader": tool, "exit": exit_code,
+                                        "name_matches_nfc": match, "entry_count": len(names)}, ensure_ascii=True))
+                      if format_name == "portable" and tool == "python":
+                          assert exit_code == 0 and match
+          PY
+      - name: Save reader comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-zip-reader-compat
+          path: evidence/
+          retention-days: 3
+
