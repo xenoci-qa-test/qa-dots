@@ -1,0 +1,78 @@
+
+name: QA Dots iOS localized bundle information
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  plist-localization:
+    if: github.head_ref == 'dots-qa-ios-plist-localization' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify Korean and English bundle strings after an unsigned build
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources/en.lproj" "$tmp/Sources/ko.lproj"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QALocalizedInfo
+          options:
+            developmentLanguage: en
+          targets:
+            QALocalizedInfo:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.infoplfixture
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_CFBundleDisplayName: QA Fallback
+                  INFOPLIST_KEY_NSCameraUsageDescription: QA sample fallback message.
+          YAML
+          cat > "$tmp/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QALocalizedApp: App {
+              var body: some Scene { WindowGroup { Text("QA Localization") } }
+          }
+          SWIFT
+          cat > "$tmp/Sources/en.lproj/InfoPlist.strings" <<'STRINGS'
+          "CFBundleDisplayName" = "QA Capture";
+          "NSCameraUsageDescription" = "Attach a photo to your sample note.";
+          STRINGS
+          cat > "$tmp/Sources/ko.lproj/InfoPlist.strings" <<'STRINGS'
+          "CFBundleDisplayName" = "QA 촬영";
+          "NSCameraUsageDescription" = "샘플 메모에 사진을 첨부합니다.";
+          STRINGS
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QALocalizedInfo.xcodeproj -target QALocalizedInfo \
+            -configuration Release -sdk iphoneos "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/products/QALocalizedInfo.app"
+          test -x "$app/QALocalizedInfo"
+          plutil -extract NSCameraUsageDescription raw -o - "$app/Info.plist" | tee "$evidence/fallback.txt"
+          for lang in en ko; do
+            plist="$app/$lang.lproj/InfoPlist.strings"
+            test -s "$plist"
+            plutil -extract CFBundleDisplayName raw -o - "$plist" | tee "$evidence/$lang-name.txt"
+            plutil -extract NSCameraUsageDescription raw -o - "$plist" | tee "$evidence/$lang-purpose.txt"
+          done
+          grep -Fxq 'QA sample fallback message.' "$evidence/fallback.txt"
+          grep -Fxq 'QA Capture' "$evidence/en-name.txt"
+          grep -Fxq 'QA 촬영' "$evidence/ko-name.txt"
+          grep -Fxq 'Attach a photo to your sample note.' "$evidence/en-purpose.txt"
+          grep -Fxq '샘플 메모에 사진을 첨부합니다.' "$evidence/ko-purpose.txt"
+      - name: Save localized InfoPlist checks
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-localized-infoplist
+          path: evidence/
+          retention-days: 3
+
