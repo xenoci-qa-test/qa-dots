@@ -1,13 +1,15 @@
 
-name: QA Dots iOS smoke
+name: QA Dots intentional XCTest failure
 on:
-  workflow_dispatch:
+  pull_request:
+    types: [opened]
 
 permissions:
   contents: read
 
 jobs:
   ios-smoke:
+    if: github.head_ref == 'dots-qa-xctest-fail' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: xenoci-macos-latest
     timeout-minutes: 20
     steps:
@@ -22,5 +24,13 @@ jobs:
           scheme="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("workspace",d.get("project",{})).get("schemes",[]); print(next(x for x in ("QADots","QADots-Package") if x in s))' "$RUNNER_TEMP/qa-dots-schemes.json")"
           device="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["devices"]; print(next(x["udid"] for k, xs in reversed(list(d.items())) if ".iOS-" in k for x in xs if x["name"].startswith("iPhone") and x.get("isAvailable")))' "$RUNNER_TEMP/qa-dots-simulators.json")"
           printf 'QA scheme=%s simulator=%s\n' "$scheme" "$device"
-          xcodebuild test -scheme "$scheme" -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO
+          xcodebuild test -scheme "$scheme" -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/qa-dots-failure.xcresult"
+      - name: Publish XCTest result bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-dots-failure-xcresult
+          path: ${{ runner.temp }}/qa-dots-failure.xcresult
+          if-no-files-found: warn
+          retention-days: 3
 
