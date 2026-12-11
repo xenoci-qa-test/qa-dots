@@ -1,0 +1,57 @@
+
+name: QA Dots billing preview versus Git remote owner
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-billing-origin-plan' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          persist-credentials: false
+          path: qa-fixture
+      - name: Compare local billing plans for different remote labels
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p billing-evidence "$s"/{home,tmp,config,npm,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          cp -R qa-fixture/qa-ios-release/. "$s/project/"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          project = s/"project"
+          env = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}
+          cli = s/"npm/node_modules/@xenoci/box/bin/box.js"
+          subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True, timeout=8)
+          for label, origin in [("no-origin", None), ("qa-owner", "https://github.com/xenoci-qa-test/qa-dots.git"), ("unrelated-fictional-owner", "https://github.com/qa-fictional-owner/metadata-only.git")]:
+              if origin:
+                  action = "set-url" if label == "unrelated-fictional-owner" else "add"
+                  subprocess.run(["git", "remote", action, "origin", origin], cwd=project, env=env, check=True, timeout=8)
+              p = subprocess.run(["node", str(cli), "build", "--scheme", "QADotsRelease", "--dry-run", "--json"], cwd=project, env=env, capture_output=True, text=True, timeout=20)
+              out = p.stdout.replace(str(s), "<qa-tmp>")
+              err = p.stderr.replace(str(s), "<qa-tmp>")
+              pathlib.Path("billing-evidence", label+".txt").write_text(out+"\nSTDERR:\n"+err)
+              try:
+                  obj = json.loads(out)
+              except ValueError:
+                  obj = {}
+              plan = obj.get("plan") or {}
+              print(json.dumps({"case":label, "exit":p.returncode, "billing":plan.get("billing"), "blocker":plan.get("blocker"), "error":str(obj.get("error") or err.strip())[:450]}))
+          PY
+      - name: Save local billing plans
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-billing-origin-plan
+          path: billing-evidence/
+          retention-days: 3
+
