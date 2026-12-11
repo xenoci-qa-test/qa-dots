@@ -1,0 +1,52 @@
+
+name: QA Dots public plugin checkout launcher
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-plugin-launcher' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/box-cli
+          persist-credentials: false
+          path: public-plugin
+      - name: Compare checked-out and packaged launchers without sign-in
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p plugin-evidence "$s"/{home,tmp,config,npm,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          git -C public-plugin rev-parse HEAD > plugin-evidence/plugin-sha.txt
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          root = pathlib.Path("public-plugin").resolve()
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          mcp = json.loads((root/".mcp.json").read_text())["mcpServers"]["box"]
+          configured = mcp["args"][0]
+          if mcp.get("command") != "node" or configured != "${CLAUDE_PLUGIN_ROOT}/npm/bin/box.js":
+              raise SystemExit("Plugin launcher changed; do not execute an uninspected command")
+          report = {"source_vendor_dir_present": (root/"npm/vendor").is_dir(), "plugin_launcher": configured}
+          for label, entry in [("github-plugin", root/"npm/bin/box.js"), ("npm-package", s/"npm/node_modules/@xenoci/box/bin/box.js")]:
+              p = subprocess.run(["node", str(entry), "--version"], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=15)
+              summary = (p.stdout + "\n" + p.stderr).strip().replace(str(s), "<qa-tmp>").replace(str(root), "<plugin>")
+              report[label] = {"exit": p.returncode, "message": summary[:600]}
+          pathlib.Path("plugin-evidence/report.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save launcher diagnostics
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-plugin-launcher
+          path: plugin-evidence/
+          retention-days: 3
+
