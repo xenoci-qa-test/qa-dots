@@ -1,0 +1,51 @@
+
+name: QA Dots CLI doctor before sign-in
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-doctor:
+    if: github.head_ref == 'dots-qa-cli-doctor' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Diagnose a fresh isolated CLI installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir -p doctor-evidence "$scratch"/{home,tmp,config,npm,project,cache}
+          touch "$scratch/user.npmrc" "$scratch/global.npmrc"
+          env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --cache "$scratch/cache" --userconfig "$scratch/user.npmrc" --globalconfig "$scratch/global.npmrc" --prefix "$scratch/npm" @xenoci/box@0.2.14
+          python3 - "$scratch" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          o = pathlib.Path("doctor-evidence")
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          for label, args in [("version", ["--version"]), ("help", ["doctor", "--help"]), ("doctor", ["doctor"]), ("doctor-json", ["doctor", "--json"])]:
+              try:
+                  p = subprocess.run(["node", str(cli), *args], env=clean, cwd=s/"project", capture_output=True, timeout=20)
+                  rc, stdout, stderr = p.returncode, p.stdout, p.stderr
+              except subprocess.TimeoutExpired:
+                  rc, stdout, stderr = 124, b"", b"Timed out"
+              stdout, stderr = (x[:16000].decode("utf-8", "replace").replace(str(s), "<qa-tmp>") for x in (stdout, stderr))
+              (o / (label + ".txt")).write_text("exit: " + str(rc) + "\nstdout:\n" + stdout + "\nstderr:\n" + stderr)
+              def is_json(text):
+                  try:
+                      json.loads(text)
+                      return True
+                  except ValueError:
+                      return False
+              print(json.dumps({"case": label, "exit": rc, "stdout_json": is_json(stdout), "stderr_json": is_json(stderr)}))
+          PY
+      - name: Publish doctor transcripts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-cli-doctor-transcripts
+          path: doctor-evidence/*.txt
+          retention-days: 3
+
