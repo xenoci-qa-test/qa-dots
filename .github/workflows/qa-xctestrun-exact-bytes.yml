@@ -1,0 +1,111 @@
+
+name: QA Dots XCTest exact UTF-8 bytes through ASCII transport
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  runtime-exact-bytes:
+    if: github.head_ref == 'dots-qa-xctestrun-exact-bytes' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare raw text and encoded bytes in one XCTest
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              private func record(_ label: String, _ bytes: Data) {
+                  let text = label + bytes.base64EncodedString()
+                  let attachment = XCTAttachment(data: Data(text.utf8), uniformTypeIdentifier: "public.plain-text")
+                  attachment.lifetime = .keepAlways
+                  add(attachment)
+              }
+              func testRuntimeBytes() throws {
+                  let env = ProcessInfo.processInfo.environment
+                  let raw = try XCTUnwrap(env["QA_RUNTIME_MODE"])
+                  let carrier = try XCTUnwrap(env["QA_RUNTIME_BYTES"])
+                  let bytes = try XCTUnwrap(Data(base64Encoded: carrier))
+                  XCTAssertEqual(raw, String(data: bytes, encoding: .utf8))
+                  record("qa-raw-bytes:", Data(raw.utf8))
+                  record("qa-packed-bytes:", bytes)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build.log" 2>&1
+          manifest="$(find "$tmp/Derived/Build/Products" -name '*.xctestrun' -print | sed -n '1p')"
+          test -f "$manifest"
+          carrier="$(python3 -c 'import base64,unicodedata; print(base64.b64encode(unicodedata.normalize("NFC","한글 모드 A").encode()).decode())')"
+          TEST_RUNNER_QA_RUNTIME_MODE="한글 모드 A" TEST_RUNNER_QA_RUNTIME_BYTES="$carrier" \
+            xcodebuild -quiet -xctestrun "$manifest" -destination 'platform=macOS,arch=arm64' \
+            -parallel-testing-enabled NO -resultBundlePath "$tmp/Bytes.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test-without-building > "$evidence/xcode.log" 2>&1
+          mkdir -p "$evidence/attachments"
+          xcrun xcresulttool get test-results summary --path "$tmp/Bytes.xcresult" > "$evidence/summary.json"
+          xcrun xcresulttool export attachments --path "$tmp/Bytes.xcresult" \
+            --output-path "$evidence/attachments" > "$evidence/export.log"
+          python3 - "$evidence" <<'PY' | tee "$evidence/verification.json"
+          import base64
+          import json
+          import sys
+          import unicodedata
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          summary = json.loads((root / "summary.json").read_text())
+          expected = unicodedata.normalize("NFC", "한글 모드 A").encode()
+          values = {}
+          for path in (root / "attachments").rglob("*"):
+              if not path.is_file():
+                  continue
+              for kind in ("raw", "packed"):
+                  prefix = ("qa-" + kind + "-bytes:").encode()
+                  data = path.read_bytes()
+                  if data.startswith(prefix):
+                      values[kind] = base64.b64decode(data[len(prefix):], validate=True)
+          assert summary["passedTests"] == 1 and set(values) == {"raw", "packed"}
+          same_nfc = unicodedata.normalize("NFC", values["raw"].decode()).encode() == expected
+          print(json.dumps({"passed_tests": summary["passedTests"], "raw_same_utf8": values["raw"] == expected,
+                            "raw_same_nfc": same_nfc, "packed_same_utf8": values["packed"] == expected}))
+          assert same_nfc and values["packed"] == expected
+          PY
+      - name: Upload the synthetic byte comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xctestrun-exact-bytes-evidence
+          path: evidence/
+          retention-days: 3
+
