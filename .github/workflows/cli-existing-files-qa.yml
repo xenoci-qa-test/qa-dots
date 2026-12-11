@@ -1,0 +1,66 @@
+
+name: QA Dots CLI existing file safeguards
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-existing-files:
+    if: github.head_ref == 'dots-qa-cli-existing-files' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check existing files in an isolated fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-existing-files"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          mkdir -p "$s/project/.github/workflows"
+          printf '%s\n' '# synthetic existing workflow marker' > "$s/project/.github/workflows/box.yml"
+          printf '%s\n' '# Existing project notes' 'SYNTHETIC QA BASELINE' > "$s/project/AGENTS.md"
+          cp "$s/project/.github/workflows/box.yml" "$s/workflow-before.yml"
+          git -C "$s/project" init -q
+          git -C "$s/project" remote add origin https://github.com/xenoci-qa-test/qa-dots.git
+          cd "$s/project"
+          boxqa() {
+            env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$s/npm/node_modules/@xenoci/box/bin/box.js" "$@"
+          }
+          check() {
+            label="$1"; shift
+            code=0
+            boxqa "$@" > "$s/out/$label.txt" 2>&1 || code=$?
+            printf '\n[QA] %s exit=%s\n' "$label" "$code"
+            cat "$s/out/$label.txt"
+          }
+          check version --version
+          check existing-workflow ci init
+          if cmp -s .github/workflows/box.yml "$s/workflow-before.yml"; then
+            echo '[QA] Existing workflow unchanged'
+          else
+            echo '[QA] Existing workflow changed'
+          fi
+          check setup-help setup --help
+          if grep -q -- '--project' "$s/out/setup-help.txt"; then
+            check project-setup setup --project
+            if grep -Fqx 'SYNTHETIC QA BASELINE' AGENTS.md 2>/dev/null; then
+              echo '[QA] Existing AGENTS marker preserved'
+            else
+              echo '[QA] Existing AGENTS marker missing'
+            fi
+            find . -maxdepth 3 -type f -not -path './.git/*' -print | sort
+          fi
+      - name: Publish only diagnostic transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-existing-files-transcripts
+          path: ${{ runner.temp }}/qa-cli-existing-files/out/
+          if-no-files-found: warn
+          retention-days: 3
+
