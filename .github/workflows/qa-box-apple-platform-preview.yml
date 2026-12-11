@@ -1,0 +1,74 @@
+
+name: QA Dots Box planning for Apple companion platforms
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  platform-preview:
+    if: github.head_ref == 'dots-qa-box-apple-platform-preview' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare automatic and explicit preview for tvOS, watchOS, and visionOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/platform-preview.jsonl"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                 "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          for platform, minimum, family in [("iOS", "17.0", 1), ("tvOS", "17.0", 3),
+                                             ("watchOS", "10.0", 4), ("visionOS", "2.0", 7)]:
+              work = tmp / platform
+              (work / "Sources").mkdir(parents=True)
+              (work / "Sources/App.swift").write_text(
+                  'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n')
+              (work / "project.yml").write_text(f"""name: QAPlatform
+          targets:
+            QAPlatform:
+              type: application
+              platform: {platform}
+              deploymentTarget: '{minimum}'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.platformpreview
+                  TARGETED_DEVICE_FAMILY: {family}
+          """)
+              gen = subprocess.run(["xcodegen", "generate"], cwd=work, text=True, capture_output=True, timeout=15)
+              (evidence / f"{platform}-generate.log").write_text(gen.stdout + gen.stderr)
+              gen.check_returncode()
+              for mode, extra in [("auto", []), ("explicit", ["--platform", platform.lower()])]:
+                  args = [str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json", *extra]
+                  try:
+                      p = subprocess.run(args, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True, timeout=12)
+                  except subprocess.TimeoutExpired:
+                      print(json.dumps({"project": platform, "selection": mode, "timeout": True}))
+                      continue
+                  (evidence / f"{platform}-{mode}.stdout").write_text(p.stdout)
+                  (evidence / f"{platform}-{mode}.stderr").write_text(p.stderr)
+                  try:
+                      parsed = json.loads(p.stdout)
+                  except ValueError:
+                      parsed = None
+                  print(json.dumps({"project": platform, "selection": mode, "exit": p.returncode,
+                     "preview": parsed, "stderr": p.stderr[:320]}))
+          PY
+      - name: Save local dry-run comparisons
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-apple-platform-preview
+          path: evidence/
+          retention-days: 3
+
