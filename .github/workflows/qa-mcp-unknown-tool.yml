@@ -1,0 +1,92 @@
+
+name: QA Dots Box MCP recovery from an unknown tool
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  protocol:
+    if: github.head_ref == 'dots-qa-mcp-unknown-tool' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that an unknown tool does not break the MCP connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/protocol-summary.jsonl"
+          import json, os, pathlib, select, subprocess, sys, time
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                 "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          with (evidence / "mcp.stderr").open("wb") as stderr:
+              p = subprocess.Popen([str(tmp / "cli/node_modules/.bin/box"), "mcp"],
+                  cwd=tmp / "empty", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                  stderr=stderr, bufsize=0)
+              buf = bytearray()
+              def send(method, ident=None, params=None):
+                  item = {"jsonrpc": "2.0", "method": method}
+                  if ident is not None: item["id"] = ident
+                  if params is not None: item["params"] = params
+                  p.stdin.write((json.dumps(item) + "\n").encode())
+                  p.stdin.flush()
+              def receive(ident):
+                  deadline = time.monotonic() + 8
+                  while True:
+                      if b"\n" in buf:
+                          line, rest = buf.split(b"\n", 1)
+                          buf[:] = rest
+                          msg = json.loads(line)
+                          if msg.get("id") == ident:
+                              (evidence / f"response-{ident}.json").write_text(json.dumps(msg))
+                              return msg
+                          continue
+                      left = deadline - time.monotonic()
+                      if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+                          raise TimeoutError(f"No response for {ident}")
+                      data = os.read(p.stdout.fileno(), 65536)
+                      if not data: raise RuntimeError(f"MCP closed before reply {ident}")
+                      buf.extend(data)
+              try:
+                  send("initialize", 1, {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "dots-qa-synthetic", "version": "1"}})
+                  init = receive(1)
+                  assert "result" in init
+                  send("notifications/initialized")
+                  send("tools/list", 2)
+                  before = sorted(tool["name"] for tool in receive(2)["result"]["tools"])
+                  unknown = "qa_synthetic_nonexistent_tool_9a77"
+                  assert unknown not in before
+                  send("tools/call", 3, {"name": unknown, "arguments": {}})
+                  rejected = receive(3)
+                  print(json.dumps({"event": "unknown-tool", "reply": rejected}), flush=True)
+                  send("ping", 4)
+                  ping = receive(4)
+                  send("tools/list", 5)
+                  after = sorted(tool["name"] for tool in receive(5)["result"]["tools"])
+                  print(json.dumps({"event": "connection-after-error", "ping_ok": "result" in ping,
+                                    "tool_counts": [len(before), len(after)], "list_unchanged": before == after}))
+                  assert "error" in rejected or rejected.get("result", {}).get("isError") is True
+                  assert "result" in ping and before == after and len(before) > 0
+              finally:
+                  p.terminate()
+                  try:
+                      p.wait(timeout=3)
+                  except subprocess.TimeoutExpired:
+                      p.kill()
+                      p.wait(timeout=3)
+          PY
+      - name: Save local protocol evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-mcp-unknown-tool-recovery
+          path: evidence/
+          retention-days: 3
+
