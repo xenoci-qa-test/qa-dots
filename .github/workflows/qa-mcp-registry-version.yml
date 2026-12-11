@@ -1,0 +1,56 @@
+
+name: QA Dots MCP Registry and npm versions
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  read:
+    if: github.head_ref == 'dots-qa-mcp-registry-version' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read public version metadata only
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p version-evidence
+          for p in npm mcp; do
+            case "$p" in
+              npm) url='https://registry.npmjs.org/@xenoci%2fbox/latest' ;;
+              mcp) url='https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Xeno-CI%2Fbox&version=latest' ;;
+            esac
+            status="$(curl -q --silent --show-error --proto '=https' --max-time 18 --max-filesize 524288 --output "$s/$p.json" --write-out '%{http_code}' "$url")" || true
+            printf '%s' "$status" > "$s/$p.status"
+          done
+          python3 - "$s" <<'PY'
+          import json, pathlib, re, sys
+          src = pathlib.Path(sys.argv[1])
+          def body(key):
+              try:
+                  return json.loads((src/(key+".json")).read_text())
+              except (OSError, ValueError):
+                  return {}
+          n = body("npm")
+          m = body("mcp")
+          rows = []
+          if isinstance(m, dict):
+              for entry in m.get("servers", []):
+                  server = entry.get("server", entry)
+                  if server.get("name", "").lower() != "io.github.xeno-ci/box":
+                      continue
+                  rows.append({"server_version": server.get("version"), "npm_packages": [{"identifier": p.get("identifier"), "version": p.get("version")} for p in server.get("packages", []) if p.get("identifier") == "@xenoci/box"]})
+          report = {"npm_http": (src/"npm.status").read_text(), "npm_latest": n.get("version") if isinstance(n,dict) else None, "mcp_http": (src/"mcp.status").read_text(), "mcp_matching_latest": rows}
+          pathlib.Path("version-evidence/versions.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Save the public version comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-mcp-registry-version
+          path: version-evidence/versions.json
+          retention-days: 3
+
