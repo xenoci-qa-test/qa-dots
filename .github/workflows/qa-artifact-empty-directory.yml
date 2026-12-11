@@ -1,0 +1,69 @@
+
+name: QA Dots empty directories through raw and tar artifacts
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-artifact-empty-directory' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Prepare a file and an empty directory in two forms
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p 'raw/빈 폴더' packed
+          test -z "$(ls -A 'raw/빈 폴더')"
+          printf '%s\n' 'synthetic QA evidence' > raw/fixture.txt
+          tar -cf packed/fixture.tar -C raw .
+      - name: Upload the unwrapped directory
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-empty-dir-raw
+          path: raw/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload the tarred file
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-empty-dir-tar
+          path: packed/fixture.tar
+          if-no-files-found: error
+          retention-days: 3
+  compare:
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Download both forms into separate directories
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: qa-empty-dir-*
+          path: incoming
+          merge-multiple: false
+      - name: Verify contents and presence of the empty directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p unpacked
+          tar -xf incoming/qa-empty-dir-tar/fixture.tar -C unpacked
+          python3 - <<'PY'
+          import json
+          import unicodedata
+          from pathlib import Path
+          raw = Path("incoming/qa-empty-dir-raw")
+          packed = Path("unpacked")
+          expected = b"synthetic QA evidence\n"
+          def empty_folder(root):
+              matches = [p for p in root.iterdir() if p.is_dir() and unicodedata.normalize("NFC", p.name) == "빈 폴더"]
+              return len(matches) == 1 and not any(matches[0].iterdir())
+          same_bytes = (raw / "fixture.txt").read_bytes() == (packed / "fixture.txt").read_bytes() == expected
+          result = {"same_file_bytes": same_bytes, "raw_empty_directory": empty_folder(raw),
+                    "tar_empty_directory": empty_folder(packed)}
+          print(json.dumps(result))
+          assert same_bytes and result["tar_empty_directory"], result
+          PY
+
