@@ -1,0 +1,121 @@
+
+name: QA Dots Box iOS destination validation
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  ios-destination:
+    if: github.head_ref == 'dots-qa-box-ios-destination' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare Xcode and Box destination diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project/Sources" "$tmp/home"
+          mkdir -p "$tmp/project/Tests"
+          cat > "$tmp/project/project.yml" <<'YAML'
+          name: QATestAction
+          targets:
+            QAApp:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.testaction
+            QATests:
+              type: bundle.unit-test
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Tests]
+              dependencies:
+                - target: QAApp
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+          schemes:
+            QAWithTests:
+              build:
+                targets:
+                  QAApp: all
+                  QATests: [test]
+              test:
+                targets: [QATests]
+            QABuildOnly:
+              build:
+                targets:
+                  QAApp: all
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/project/Sources/App.swift"
+          printf 'import XCTest\nfinal class Smoke: XCTestCase { func testSmoke() { XCTAssertTrue(true) } }\n' > "$tmp/project/Tests/Smoke.swift"
+          (cd "$tmp/project"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          xcodebuild -project "$tmp/project/QATestAction.xcodeproj" -list -json > "$evidence/xcode-list.json"
+          xcodebuild -project "$tmp/project/QATestAction.xcodeproj" -target QAApp -configuration Debug -showBuildSettings -json > "$evidence/xcode-settings.json"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          import xml.etree.ElementTree as ET
+          root = tmp / "project"
+          catalog = json.loads((out / "xcode-list.json").read_text())["project"]
+          assert {"QAWithTests", "QABuildOnly"} <= set(catalog["schemes"]) and "QATests" in catalog["targets"], catalog
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          settings = json.loads((out / "xcode-settings.json").read_text())
+          sdk = [x["buildSettings"].get("SDKROOT", "") for x in settings if x.get("target") == "QAApp"]
+          assert any("iphoneos" in value.lower() for value in sdk), sdk
+          scheme = "QAWithTests"
+          path = root / "QATestAction.xcodeproj/xcshareddata/xcschemes" / f"{scheme}.xcscheme"
+          doc = ET.parse(path)
+          testables = [ref.attrib.get("BlueprintName") for ref in doc.findall("./TestAction/Testables/TestableReference/BuildableReference")]
+          assert testables == ["QATests"], testables
+          for case, destination in [
+              ("valid-generic", "generic/platform=iOS Simulator"),
+              ("unknown-device", "platform=iOS Simulator,name=QA Missing Device"),
+              ("unknown-platform", "platform=iOS Simulat0r,name=iPhone 17"),
+              ("unsupported-os", "platform=iOS Simulator,name=iPhone 17,OS=99.0"),
+          ]:
+              flags = ["--destination", destination]
+              xc = subprocess.run(["xcodebuild", "-project", "QATestAction.xcodeproj", "-scheme", scheme,
+                                   "-destination-timeout", "1", "-destination", destination, "-showBuildSettings", "-json"],
+                                  cwd=root, capture_output=True, text=True, timeout=35)
+              (out / f"{case}-xcode.stdout").write_text(xc.stdout, encoding="utf-8")
+              # Keep only the first error to avoid including simulator identifiers from Xcode's list.
+              xc_error = next((line for line in xc.stderr.splitlines() if "error:" in line), "")
+              if case == "valid-generic":
+                  assert xc.returncode == 0, xc_error
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "test", "--dry-run", "--json", "--scheme", scheme, *flags],
+                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{case}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{case}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              try:
+                  data = json.loads(p.stdout)
+              except ValueError:
+                  data = {}
+              plan = data.get("plan") or {}
+              print(json.dumps({"case": case, "xcode_sdk": sdk, "xcode_testables": testables, "xcode_exit": xc.returncode, "xcode_error": xc_error, "exit": p.returncode, "ok": data.get("ok"),
+                                "input": flags, "apple_platform": plan.get("apple_platform"), "target": plan.get("target"),
+                                "simulator": plan.get("simulator"),
+                                "tests": plan.get("tests"), "warnings": plan.get("warnings"),
+                                "blocker": plan.get("blocker"), "error": data.get("error"), "stderr": p.stderr[:250]}))
+          PY
+      - name: Save local preview diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-ios-destination-diagnostics
+          path: evidence/
+          retention-days: 3
+
