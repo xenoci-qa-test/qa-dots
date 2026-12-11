@@ -1,0 +1,60 @@
+
+name: QA Dots merge artifacts with unique internal paths
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-artifact-merge-unique-paths' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Write two results with unique internal folders
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stage-mobile/mobile stage-desktop/desktop
+          printf '%s\n' '{"suite":"mobile","passedTests":1}' > stage-mobile/mobile/result.json
+          printf '%s\n' '{"suite":"desktop","passedTests":2}' > stage-desktop/desktop/result.json
+      - name: Upload mobile evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-merge-paths-mobile
+          path: stage-mobile/
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload desktop evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-merge-paths-desktop
+          path: stage-desktop/
+          if-no-files-found: error
+          retention-days: 3
+  collect:
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Merge the two artifacts into one root
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: qa-merge-paths-*
+          path: combined
+          merge-multiple: true
+      - name: Verify both named result files were preserved
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path("combined")
+          expected = {"mobile/result.json": {"suite": "mobile", "passedTests": 1},
+                      "desktop/result.json": {"suite": "desktop", "passedTests": 2}}
+          actual = {p.relative_to(root).as_posix(): json.loads(p.read_text()) for p in root.rglob("result.json")}
+          print(json.dumps({"preserved_paths": sorted(actual), "passed_total": sum(r["passedTests"] for r in actual.values())}))
+          assert actual == expected, actual
+          PY
+
