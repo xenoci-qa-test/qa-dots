@@ -1,0 +1,51 @@
+
+name: QA Dots preflight marketing version format
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-marketing-version-format' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/skills
+          persist-credentials: false
+          path: public-skills
+      - name: Check CFBundleShortVersionString formats offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p marketing-version-evidence
+          git -C public-skills rev-parse HEAD > marketing-version-evidence/skills-sha.txt
+          python3 - <<'PY'
+          import json, os, pathlib, plistlib, subprocess, sys, tempfile, zipfile
+          script = pathlib.Path("public-skills/skills/testflight-preflight/scripts/preflight.py").resolve()
+          out = pathlib.Path("marketing-version-evidence")
+          cases = [("one-part", "1"), ("two-parts", "1.2"), ("three-parts", "1.2.3"), ("unicode-digits", "١.٢.٣"), ("letter-suffix", "1.2.3b")]
+          with tempfile.TemporaryDirectory() as tmp:
+              clean = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp, "LC_ALL": "C"}
+              for label, version in cases:
+                  path = pathlib.Path(tmp)/(label+".ipa")
+                  info = {"CFBundleIdentifier": "dev.example.qadots", "CFBundleShortVersionString": version, "CFBundleVersion": "42", "UILaunchScreen": {}, "ITSAppUsesNonExemptEncryption": False}
+                  privacy = {"NSPrivacyTracking": False, "NSPrivacyAccessedAPITypes": [], "NSPrivacyCollectedDataTypes": []}
+                  with zipfile.ZipFile(path, "w") as z:
+                      z.writestr("Payload/Synthetic.app/Info.plist", plistlib.dumps(info))
+                      z.writestr("Payload/Synthetic.app/PrivacyInfo.xcprivacy", plistlib.dumps(privacy))
+                  p = subprocess.run([sys.executable, str(script), "--ipa", str(path), "--json"], env=clean, cwd=tmp, capture_output=True, text=True, timeout=15)
+                  data = json.loads(p.stdout)
+                  (out/(label+".json")).write_text(p.stdout.replace(tmp, "<qa-tmp>"))
+                  findings = [{"status": x["status"], "code": x.get("code")} for x in data["findings"] if x["check"] == "version"]
+                  print(json.dumps({"case": label, "marketing_version": version, "exit": p.returncode, "verdict": data["verdict"], "version_findings": findings}))
+          PY
+      - name: Save offline preflight comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-marketing-version-format
+          path: marketing-version-evidence/
+          retention-days: 3
+
