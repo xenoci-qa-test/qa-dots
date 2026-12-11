@@ -1,0 +1,76 @@
+
+name: QA Dots Box case-only source rename
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  case-only-rename:
+    if: github.head_ref == 'dots-qa-box-case-only-source-rename' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare actual casing and source IDs after moving one file
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" "$PWD/qa-fixture/qa-ios-release" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          tmp, out, fixture = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          root = tmp / "case-rename"
+          shutil.copytree(fixture, root)
+          before = root / "QACaseFixture.swift"
+          after = root / "qacasefixture.swift"
+          intermediate = root / "QATemporaryName.swift"
+          contents = b"// same synthetic QA source\n"
+          before.write_bytes(contents)
+          starting_inode = before.stat().st_ino
+          hashes = {}
+          for label, name in (("original", before.name), ("case-only-rename", after.name), ("restore", before.name)):
+              if label == "case-only-rename":
+                  before.rename(intermediate)
+                  intermediate.rename(after)
+              if label == "restore":
+                  after.rename(intermediate)
+                  intermediate.rename(before)
+              disk = [p.name for p in root.iterdir() if p.name.casefold() == before.name.casefold()]
+              assert disk == [name] and (root / name).read_bytes() == contents
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json"],
+                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{label}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{label}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              data = json.loads(p.stdout)
+              displayed = [n for n in data.get("files", []) if n.casefold() == before.name.casefold()]
+              hashes[label] = data.get("source_hash")
+              print(json.dumps({"case": label, "actual_name": name, "preview_names": displayed,
+                                "same_inode": (root / name).stat().st_ino == starting_inode,
+                                "source_hash": hashes[label], "exit": p.returncode}))
+              assert p.returncode == 0 and hashes[label]
+          print(json.dumps({"renamed_hash_equal": hashes["original"] == hashes["case-only-rename"],
+                            "restored_hash_equal": hashes["original"] == hashes["restore"]}))
+          PY
+      - name: Save local case-only rename evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-box-case-only-rename
+          path: evidence/
+          retention-days: 3
+
