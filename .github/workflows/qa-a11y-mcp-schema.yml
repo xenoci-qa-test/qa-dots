@@ -1,0 +1,106 @@
+
+
+
+name: QA Dots accessibility CLI and MCP schema
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  a11y-schema:
+    if: github.head_ref == 'dots-qa-a11y-mcp-schema' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare help and tool schemas without invoking tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir -p mcp-evidence "$scratch"/{home,tmp,config,npm,project,cache}
+          touch "$scratch/user.npmrc" "$scratch/global.npmrc"
+          proxy_env=(PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp")
+          for key in HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy; do
+            if value="$(printenv "$key")"; then
+              proxy_env+=("$key=$value")
+            fi
+          done
+          env -i "${proxy_env[@]}" npm install --fetch-retries 0 --fetch-timeout 20000 --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --cache "$scratch/cache" --userconfig "$scratch/user.npmrc" --globalconfig "$scratch/global.npmrc" --prefix "$scratch/npm" @xenoci/box@0.2.14
+          python3 - "$scratch" <<'PY'
+          import asyncio, json, os, pathlib, re, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          async def drive():
+              report = {"phase": "start"}
+              with (pathlib.Path("mcp-evidence") / "stderr.txt").open("wb") as stderr:
+                  p = await asyncio.create_subprocess_exec("node", str(cli), "mcp", cwd=s/"project", env=clean, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=262144)
+                  async def send(method, req_id=None, params=None):
+                      msg = {"jsonrpc": "2.0", "method": method}
+                      if req_id is not None: msg["id"] = req_id
+                      if params is not None: msg["params"] = params
+                      p.stdin.write((json.dumps(msg) + "\n").encode())
+                      await p.stdin.drain()
+                  async def reply(req_id):
+                      for _ in range(12):
+                          line = await p.stdout.readline()
+                          if not line: raise EOFError("server closed stdout")
+                          msg = json.loads(line)
+                          if msg.get("id") == req_id:
+                              return msg
+                      raise ValueError("matching JSON-RPC reply not found")
+                  async def session():
+                      report["phase"] = "initialize"
+                      await send("initialize", 1, {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "dots-qa", "version": "1"}})
+                      init = await reply(1)
+                      if "error" in init:
+                          report["rpc_error_code"] = init["error"].get("code")
+                          return
+                      result = init["result"]
+                      report["protocol_version"] = result.get("protocolVersion")
+                      report["tools_capability"] = "tools" in result.get("capabilities", {})
+                      report["phase"] = "tools/list"
+                      await send("notifications/initialized")
+                      await send("tools/list", 2, {})
+                      listing = await reply(2)
+                      if "error" in listing:
+                          report["rpc_error_code"] = listing["error"].get("code")
+                          return
+                      page = listing["result"]
+                      report["more_pages"] = bool(page.get("nextCursor"))
+                      report["schemas"] = {}
+                      for tool in page["tools"]:
+                          if tool.get("name") in {"audit", "a11y_audit", "screenshot"}:
+                              schema = tool.get("inputSchema", {})
+                              report["schemas"][tool["name"]] = {"options": sorted(schema.get("properties", {})), "required": schema.get("required", [])}
+                      report["phase"] = "complete"
+                  try:
+                      await asyncio.wait_for(session(), 15)
+                  except (TimeoutError, EOFError, ValueError, OSError, KeyError) as e:
+                      report["error_type"] = type(e).__name__
+                  finally:
+                      p.stdin.close()
+                      try:
+                          await asyncio.wait_for(p.wait(), 3)
+                      except TimeoutError:
+                          p.kill()
+                          await p.wait()
+                      report["process_exit"] = p.returncode
+              pathlib.Path("mcp-evidence/report.json").write_text(json.dumps(report, indent=2))
+              print(json.dumps(report))
+          help_result = subprocess.run(["node", str(cli), "a11y", "--help"], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=12)
+          print(json.dumps({"cli_exit": help_result.returncode, "cli_options": sorted(set(re.findall(r"--[a-z][a-z-]+", help_result.stdout + help_result.stderr)))}))
+          pathlib.Path("mcp-evidence/cli-help.txt").write_text(help_result.stdout + help_result.stderr)
+          asyncio.run(drive())
+          PY
+      - name: Publish local help and schema report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-a11y-mcp-schema
+          path: |
+            mcp-evidence/report.json
+            mcp-evidence/cli-help.txt
+          retention-days: 3
+
