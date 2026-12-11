@@ -1,0 +1,62 @@
+
+name: QA Dots default installer with custom ZDOTDIR
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.head_ref == 'dots-qa-installer-zdotdir' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare profile edited with profile actually used by zsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p installer-evidence "$s"/{home,tmp,config}
+          curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 15 --max-filesize 250000 -A 'XenoBox-QA-Dots/1' https://xenobox.dev/install.sh -o "$s/installer.sh"
+          python3 - "$s" <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          script = s/"installer.sh"
+          expected = "c1fb516765f9e13c4d83e991c6d17421be817302b364ef4705f7939aebd896d3"
+          base = "/usr/bin:/bin:/usr/sbin:/sbin"
+          home = s/"home"
+          dest = home/".local/bin"
+          dotdir = s/"custom-zdotdir"
+          dotdir.mkdir()
+          profile = dotdir/".zshrc"
+          marker = "QA_CUSTOM_ZDOT=yes"
+          profile.write_text(marker + "\n")
+          report = {"matches_reviewed_installer": hashlib.sha256(script.read_bytes()).hexdigest() == expected}
+          if report["matches_reviewed_installer"]:
+              clean = {"PATH": base, "HOME": str(home), "TMPDIR": str(s/"tmp"), "SHELL": "/bin/zsh", "ZDOTDIR": str(dotdir), "XDG_CONFIG_HOME": str(s/"config"), "BOX_INSTALL_DIR": str(dest), "BOX_VERSION": "0.2.13", "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+              for key in ("HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"):
+                  if key in os.environ: clean[key] = os.environ[key]
+              try:
+                  p = subprocess.run(["/bin/sh", str(script)], env=clean, cwd=s, capture_output=True, text=True, timeout=45)
+                  report["installer_exit"] = p.returncode
+                  report["tells_new_terminal"] = "new terminals have box" in p.stdout
+              except subprocess.TimeoutExpired:
+                  report["installer_exit"] = 124
+              rcfile = home/".zshrc"
+              report["home_rc_path_added"] = rcfile.is_file() and "export PATH=" in rcfile.read_text()
+              report["custom_rc_path_added"] = "export PATH=" in profile.read_text()
+              q = subprocess.run(["/bin/zsh", "-ic", '[[ $QA_CUSTOM_ZDOT == yes ]] && print -r -- custom-profile-read; command -v box'], env=clean, cwd=s, capture_output=True, text=True, timeout=12)
+              report["new_shell_read_custom_profile"] = "custom-profile-read" in q.stdout.splitlines()
+              report["new_shell_resolved_installed_box"] = str(dest/"box") in q.stdout.splitlines()
+              report["new_shell_lookup_exit"] = q.returncode
+          pathlib.Path("installer-evidence/result.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Publish only sanitized installation results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-installer-zdotdir
+          path: installer-evidence/
+          retention-days: 3
+
