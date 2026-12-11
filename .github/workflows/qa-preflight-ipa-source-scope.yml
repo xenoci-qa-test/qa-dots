@@ -1,0 +1,57 @@
+
+name: QA Dots IPA inspection with unrelated working tree
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-preflight-ipa-source-scope' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/skills
+          persist-credentials: false
+          path: public-skills
+      - name: Compare identical IPA from three working-directory contexts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ipa-scope-evidence
+          git -C public-skills rev-parse HEAD > ipa-scope-evidence/skills-sha.txt
+          python3 - <<'PY'
+          import json, os, pathlib, plistlib, subprocess, sys, tempfile, zipfile
+          script = pathlib.Path("public-skills/skills/testflight-preflight/scripts/preflight.py").resolve()
+          out = pathlib.Path("ipa-scope-evidence")
+          with tempfile.TemporaryDirectory() as path:
+              tmp = pathlib.Path(path)
+              clean = {"PATH": os.environ["PATH"], "HOME": path, "TMPDIR": path, "LC_ALL": "C"}
+              neutral = tmp/"neutral"
+              unrelated = tmp/"unrelated"
+              correct = tmp/"app-sources"
+              for folder in (neutral, unrelated, correct): folder.mkdir()
+              (unrelated/"OtherApp.swift").write_text("import AVFoundation\nfunc inspectCamera() { AVCaptureDevice.requestAccess(for: .video) { _ in } }\n")
+              (correct/"Main.swift").write_text("let sampleName = \"No camera app\"\n")
+              archive = tmp/"SameApp.ipa"
+              info = {"CFBundleIdentifier": "dev.example.qadots.nocamera", "CFBundleShortVersionString": "1.0.0", "CFBundleVersion": "42", "UILaunchScreen": {}, "ITSAppUsesNonExemptEncryption": False}
+              privacy = {"NSPrivacyTracking": False, "NSPrivacyAccessedAPITypes": [], "NSPrivacyCollectedDataTypes": []}
+              with zipfile.ZipFile(archive, "w") as z:
+                  z.writestr("Payload/Synthetic.app/Info.plist", plistlib.dumps(info))
+                  z.writestr("Payload/Synthetic.app/PrivacyInfo.xcprivacy", plistlib.dumps(privacy))
+              for label, cwd, explicit in [("neutral-no-project", neutral, []), ("unrelated-no-project", unrelated, []), ("unrelated-explicit-project", unrelated, [str(correct)])]:
+                  p = subprocess.run([sys.executable, str(script), "--ipa", str(archive), "--json", *explicit], env=clean, cwd=cwd, capture_output=True, text=True, timeout=15)
+                  data = json.loads(p.stdout)
+                  (out/(label+".json")).write_text(p.stdout.replace(path, "<qa-tmp>"))
+                  findings = [{"status": x["status"], "code": x.get("code"), "file": pathlib.Path(x.get("file") or ".").name} for x in data["findings"] if x["check"] == "purpose string"]
+                  print(json.dumps({"case": label, "exit": p.returncode, "verdict": data["verdict"], "purpose_findings": findings}))
+          PY
+      - name: Save offline preflight comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-preflight-ipa-source-scope
+          path: ipa-scope-evidence/
+          retention-days: 3
+
