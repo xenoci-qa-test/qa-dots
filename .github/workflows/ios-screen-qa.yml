@@ -2,7 +2,7 @@
 name: QA Dots iPhone first-screen artifact
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
 permissions:
   contents: read
 jobs:
@@ -28,7 +28,7 @@ jobs:
           xcrun simctl status_bar "$device" override --time "9:41"
           xcrun simctl launch "$device" dev.xenobox.qa.dots.release
           sleep 2
-          xcrun simctl io "$device" screenshot "$RUNNER_TEMP/qa-first-screen.png"
+          xcrun simctl io "$device" screenshot --display=1 "$RUNNER_TEMP/qa-first-screen.png"
           test -s "$RUNNER_TEMP/qa-first-screen.png"
           sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/qa-first-screen.png"
       - name: Publish screenshot
