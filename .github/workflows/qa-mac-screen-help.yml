@@ -1,0 +1,41 @@
+
+name: QA Dots macOS screenshot and input CLI help
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  mac-screen-help:
+    if: github.head_ref == 'dots-qa-mac-screen-help' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read local help without opening a session
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p screen-help "$s"/{home,tmp,config,npm,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          for label, args in [("screenshot", ["screenshot", "--help"]), ("input", ["input", "--help"]), ("input-click", ["input", "click", "--help"]), ("start", ["start", "--help"])]:
+              p = subprocess.run(["node", str(cli), *args], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=12)
+              output = (p.stdout + "\n" + p.stderr).replace(str(s), "<qa-tmp>")
+              pathlib.Path("screen-help", label + ".txt").write_text(output)
+              lines = [l.strip() for l in output.splitlines() if re.search(r"\bUsage:|--mac\b|\bclick\b|\bsession\b|unrecognized", l, re.I)]
+              print(json.dumps({"case": label, "exit": p.returncode, "help": lines[:10]}))
+          PY
+      - name: Publish local help transcripts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-mac-screen-help
+          path: screen-help/
+          retention-days: 3
+
