@@ -1,0 +1,38 @@
+
+name: QA Dots step output and summary on macOS
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  summary-roundtrip:
+    if: github.head_ref == 'dots-qa-runner-step-summary' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Write multiline UTF-8 output
+        id: evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n' 'result<<QA_DOTS_END'
+            printf '%s\n' '설치 완료 ✅' '두 번째 줄: café | A/B'
+            printf '%s\n' 'QA_DOTS_END'
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify output bytes and publish a Markdown job summary
+        shell: bash
+        env:
+          QA_RESULT: ${{ steps.evidence.outputs.result }}
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s\n' '설치 완료 ✅' '두 번째 줄: café | A/B')"
+          [[ "$QA_RESULT" == "$expected" ]]
+          {
+            printf '%s\n\n' '### QA Dots: macOS step output'
+            printf '%s\n' '| 항목 | 결과 |' '| --- | --- |' '| UTF-8 여러 줄 | PASS ✅ |'
+            printf '\n%s\n' '~~~text' "$QA_RESULT" '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'Multi-line UTF-8 output matched exactly.\n'
+
