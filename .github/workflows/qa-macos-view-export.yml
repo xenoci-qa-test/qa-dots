@@ -1,0 +1,76 @@
+
+name: QA Dots SwiftUI view export on macOS
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  view-export:
+    if: github.head_ref == 'dots-qa-macos-view-export' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Render a fixture view and verify the PNG contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          tmp="$(mktemp -d)"
+          cat > "$tmp/Render.swift" <<'SWIFT'
+          import AppKit
+          import Foundation
+          import SwiftUI
+          struct ViewFixture: View {
+              var body: some View {
+                  ZStack {
+                      HStack(spacing: 0) {
+                          Color(red: 1, green: 0, blue: 0)
+                          Color(red: 0, green: 0, blue: 1)
+                      }
+                      Text("QA View").font(.system(size: 24, weight: .bold)).foregroundStyle(.white)
+                  }
+                  .frame(width: 320, height: 180)
+              }
+          }
+          struct Evidence: Codable {
+              let width: Int
+              let height: Int
+              let leftRGB: [Double]
+              let rightRGB: [Double]
+          }
+          @main
+          struct Render {
+              @MainActor static func main() throws {
+                  let renderer = ImageRenderer(content: ViewFixture())
+                  renderer.scale = 1
+                  guard let cgImage = renderer.cgImage,
+                        let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]),
+                        let bitmap = NSBitmapImageRep(data: png),
+                        let left = bitmap.colorAt(x: 40, y: 90)?.usingColorSpace(.deviceRGB),
+                        let right = bitmap.colorAt(x: 280, y: 90)?.usingColorSpace(.deviceRGB)
+                  else { fatalError("Fixture PNG unavailable") }
+                  let proof = Evidence(width: bitmap.pixelsWide, height: bitmap.pixelsHigh,
+                      leftRGB: [left.redComponent, left.greenComponent, left.blueComponent].map(Double.init),
+                      rightRGB: [right.redComponent, right.greenComponent, right.blueComponent].map(Double.init))
+                  let report = try JSONEncoder().encode(proof)
+                  print(String(decoding: report, as: UTF8.self))
+                  guard proof.width == 320, proof.height == 180,
+                        left.redComponent > 0.8, left.blueComponent < 0.2,
+                        right.blueComponent > 0.8, right.redComponent < 0.2
+                  else { fatalError("Unexpected dimensions or pixel colours") }
+                  try png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]), options: .atomic)
+              }
+          }
+          SWIFT
+          swiftc -parse-as-library "$tmp/Render.swift" -o "$tmp/render" 2>&1 | tee evidence/build.log
+          "$tmp/render" evidence/fixture-view.png 2>&1 | tee evidence/render.log
+          test -s evidence/fixture-view.png
+      - name: Save fixture PNG and pixel validation
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-swiftui-view-export
+          path: evidence/
+          retention-days: 3
+
