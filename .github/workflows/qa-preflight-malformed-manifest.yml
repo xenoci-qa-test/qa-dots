@@ -1,0 +1,87 @@
+
+name: QA Dots Box preflight malformed privacy manifest
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  validation:
+    if: github.head_ref == 'dots-qa-preflight-malformed-manifest' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare parseable, malformed, and missing privacy manifest files
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          for variant in valid malformed missing; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources"
+            cat > "$work/project.yml" <<'YAML'
+          name: QAManifest
+          targets:
+            QAManifest:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.manifestcheck
+          YAML
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAApp: App {
+              var body: some Scene { WindowGroup { Text("QA") } }
+          }
+          SWIFT
+            if [[ "$variant" == valid ]]; then
+              python3 - "$work/Sources/PrivacyInfo.xcprivacy" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "wb") as f:
+              plistlib.dump({"NSPrivacyTracking": False, "NSPrivacyCollectedDataTypes": [],
+                             "NSPrivacyAccessedAPITypes": []}, f)
+          PY
+              plutil -lint "$work/Sources/PrivacyInfo.xcprivacy" | tee "$evidence/valid-lint.txt"
+            elif [[ "$variant" == malformed ]]; then
+              printf '%s\n' '<?xml version="1.0"?><plist version="1.0"><dict><key>NSPrivacyTracking</key>' > "$work/Sources/PrivacyInfo.xcprivacy"
+              plutil -lint "$work/Sources/PrivacyInfo.xcprivacy" > "$evidence/malformed-lint.txt" 2>&1 || true
+              python3 - "$work/Sources/PrivacyInfo.xcprivacy" <<'PY'
+          import plistlib, sys
+          try:
+              with open(sys.argv[1], "rb") as f:
+                  plistlib.load(f)
+          except Exception:
+              print("Truncated manifest is not a valid property list.")
+          else:
+              raise SystemExit("Malformed fixture unexpectedly parsed.")
+          PY
+            fi
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            status=0
+            (cd "$tmp/empty"; env -i PATH="$PATH" HOME="$tmp/home" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/cli/node_modules/.bin/box" preflight --path "$work" --json) \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant.json" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              result = json.load(f)
+          print(json.dumps({"case": sys.argv[1], "exit": int(sys.argv[2]),
+              "privacy_findings": [x for x in result.get("findings", []) if "privacy" in x.get("rule", "").lower()]}))
+          PY
+          done
+      - name: Save parser checks and local reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-malformed-privacy-manifest
+          path: evidence/
+          retention-days: 3
+
