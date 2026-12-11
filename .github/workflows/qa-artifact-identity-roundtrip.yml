@@ -1,0 +1,74 @@
+
+name: QA Dots verify artifact identity across jobs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-artifact-identity-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Bind synthetic results to this PR and run
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          root = Path("evidence")
+          summary = b'{"passedTests":1,"failedTests":0}\n'
+          (root / "test-summary.json").write_bytes(summary)
+          meta = {"pr_head": os.environ["PR_HEAD_SHA"], "event_sha": os.environ["GITHUB_SHA"],
+                  "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                  "summary_sha256": hashlib.sha256(summary).hexdigest()}
+          (root / "identity.json").write_text(json.dumps(meta), encoding="utf-8")
+          PY
+      - name: Upload evidence under the run and attempt name
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 3
+  verify:
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Download only this run attempt
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: qa-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: incoming
+      - name: Verify artifact identity and the bundled result checksum
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          root = Path("incoming")
+          identity = json.loads((root / "identity.json").read_bytes())
+          data = (root / "test-summary.json").read_bytes()
+          expected = {"pr_head": os.environ["PR_HEAD_SHA"], "event_sha": os.environ["GITHUB_SHA"],
+                      "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+          fields = {key: identity.get(key) == value for key, value in expected.items()}
+          summary_ok = json.loads(data) == {"passedTests": 1, "failedTests": 0}
+          checksum_ok = hashlib.sha256(data).hexdigest() == identity.get("summary_sha256")
+          print(json.dumps({"identity_fields_match": fields, "checksum_matches": checksum_ok,
+                            "summary_matches": summary_ok}))
+          assert all(fields.values()) and summary_ok and checksum_ok
+          PY
+
