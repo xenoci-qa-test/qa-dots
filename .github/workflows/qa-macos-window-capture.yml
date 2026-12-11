@@ -1,0 +1,77 @@
+
+name: QA Dots native macOS window screenshot
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  native-window:
+    if: github.head_ref == 'dots-qa-macos-window-capture' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 70f1ec45bd094f675088e59156dd1ceedcca2a2f
+          path: qa-fixture
+          persist-credentials: false
+      - name: Build at an explicit path and capture the fixture window
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          dd="$(mktemp -d)"
+          xcodebuild -quiet -project qa-fixture/qa-ios-release/QADotsRelease.xcodeproj \
+            -scheme QADotsRelease -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$dd" "CONFIGURATION_BUILD_DIR=$dd/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee evidence/build.log
+          app="$dd/products/QADotsRelease.app/Contents/MacOS/QADotsRelease"
+          if [[ ! -x "$app" ]]; then
+            find "$dd" -name '*.app' -print | tee evidence/products.txt
+            echo '::error::Fixture executable missing before launch'
+            exit 2
+          fi
+          cat > "$dd/window.swift" <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+          let pid = Int(CommandLine.arguments[1])!
+          for _ in 0..<60 {
+              let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+              let items = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+              for item in items {
+                  guard (item[kCGWindowOwnerPID as String] as? NSNumber)?.intValue == pid,
+                        (item[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                        let bounds = item[kCGWindowBounds as String] as? [String: NSNumber],
+                        (bounds["Width"]?.intValue ?? 0) >= 150,
+                        (bounds["Height"]?.intValue ?? 0) >= 100,
+                        let number = item[kCGWindowNumber as String] as? NSNumber else { continue }
+                  print(number)
+                  exit(0)
+              }
+              Thread.sleep(forTimeInterval: 0.25)
+          }
+          fputs("No on-screen window belonging to the fixture process\n", stderr)
+          exit(3)
+          SWIFT
+          swiftc "$dd/window.swift" -o "$dd/find-window"
+          "$app" > evidence/app.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          if ! wid="$("$dd/find-window" "$pid" 2> evidence/window-error.log)"; then
+            cat evidence/window-error.log evidence/app.log
+            exit 3
+          fi
+          [[ "$wid" =~ ^[1-9][0-9]*$ ]]
+          printf 'fixture_window_id=%s\n' "$wid" | tee evidence/window.txt
+          /usr/sbin/screencapture -x -o -l "$wid" evidence/fixture-window.png 2>&1 | tee evidence/capture.log
+          test -s evidence/fixture-window.png
+          sips -g pixelWidth -g pixelHeight evidence/fixture-window.png | tee evidence/image-size.txt
+      - name: Save fixture-window evidence or failure logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-fixture-window
+          path: evidence/
+          retention-days: 3
+
