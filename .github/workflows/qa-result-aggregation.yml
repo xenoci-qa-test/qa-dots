@@ -1,0 +1,59 @@
+
+name: QA Dots aggregate test results by device and attempt
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  result-aggregation:
+    if: github.head_ref == 'dots-qa-result-aggregation' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify synthetic result rollups
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/aggregation.jsonl
+          import json
+          devices = {"phone", "tablet"}
+          def aggregate(rows):
+              history = {}
+              for device, attempt, status in rows:
+                  trials = history.setdefault(device, {})
+                  if attempt in trials and trials[attempt] != status:
+                      return {"status": "conflicting-attempt"}
+                  trials[attempt] = status
+              final = {device: trials[max(trials)] for device, trials in history.items()}
+              missing = sorted(devices - final.keys())
+              prior_failure = sorted(device for device, trials in history.items()
+                                     if final[device] == "pass" and "fail" in trials.values())
+              status = "failed" if "fail" in final.values() else "incomplete" if missing else "passed"
+              return {"status": status, "final": final, "missing_devices": missing, "passed_on_retry": prior_failure}
+
+          cases = [
+              ("all-pass", [("phone", 1, "pass"), ("tablet", 1, "pass")], "passed", [], []),
+              ("failure-not-hidden", [("phone", 1, "pass"), ("tablet", 1, "fail")], "failed", [], []),
+              ("retry-preserved", [("phone", 2, "pass"), ("tablet", 1, "pass"), ("phone", 1, "fail")],
+               "passed", [], ["phone"]),
+              ("missing-tablet", [("phone", 1, "pass")], "incomplete", ["tablet"], []),
+              ("contradictory-reports", [("phone", 1, "pass"), ("phone", 1, "fail")],
+               "conflicting-attempt", [], []),
+          ]
+          for label, rows, expected, missing, retries in cases:
+              result = aggregate(rows)
+              print(json.dumps({"case": label, **result}))
+              assert result["status"] == expected
+              assert result.get("missing_devices", []) == missing
+              assert result.get("passed_on_retry", []) == retries
+          PY
+      - name: Save aggregation evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-result-aggregation
+          path: evidence/
+          retention-days: 3
+
