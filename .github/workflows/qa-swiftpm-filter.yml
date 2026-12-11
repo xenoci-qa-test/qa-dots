@@ -1,0 +1,50 @@
+
+name: QA Dots SwiftPM test filter
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  swiftpm-filter:
+    if: github.head_ref == 'dots-qa-swiftpm-filter' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare intended filter with a typo
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          fixture="$(mktemp -d)"
+          mkdir -p "$fixture/Tests/FilterTests"
+          cat > "$fixture/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "FilterProbe", targets: [.testTarget(name: "FilterTests")])
+          SWIFT
+          cat > "$fixture/Tests/FilterTests/FilterTests.swift" <<'SWIFT'
+          import XCTest
+          final class FilterTests: XCTestCase {
+              func testSelectedCase() { XCTAssertEqual(2 + 3, 5) }
+              func testOtherCase() { XCTAssertEqual(4 + 3, 7) }
+          }
+          SWIFT
+          swift --version | tee evidence/toolchain.txt
+          swift test --package-path "$fixture" --filter testSelectedCase > evidence/match.log 2>&1
+          typo_exit=0
+          swift test --package-path "$fixture" --skip-build --filter testSelectdCase > evidence/typo.log 2>&1 || typo_exit=$?
+          grep -E 'Test Case|Executed ' evidence/match.log
+          grep -Ei 'no matching|Test Case|Executed ' evidence/typo.log || true
+          printf 'typo_exit=%s\n' "$typo_exit" | tee evidence/outcome.txt
+          grep -q 'Executed 1 test, with 0 failures' evidence/match.log
+          if grep -Eq 'Test Case .+testOtherCase' evidence/match.log; then exit 1; fi
+          if grep -q 'Test Case ' evidence/typo.log; then exit 1; fi
+      - name: Save both filter logs and exit code
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: swiftpm-test-filter
+          path: evidence/
+          retention-days: 3
+
