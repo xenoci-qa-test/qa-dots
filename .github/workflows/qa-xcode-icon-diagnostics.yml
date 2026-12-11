@@ -1,0 +1,89 @@
+
+name: QA Dots Xcode iOS app icon compile diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  icon-preflight:
+    if: github.head_ref == 'dots-qa-xcode-icon-diagnostics' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare Xcode diagnostics for full-size, tiny, and missing app icon PNGs
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          for variant in full tiny missing; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources/Assets.xcassets/AppIcon.appiconset"
+            cat > "$work/project.yml" <<'YAML'
+          name: QAIcon
+          targets:
+            QAIcon:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.iconfixture
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+          YAML
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAApp: App {
+              var body: some Scene { WindowGroup { Text("QA") } }
+          }
+          SWIFT
+            python3 - "$work/Sources/Assets.xcassets/AppIcon.appiconset" "$variant" <<'PY'
+          import json, pathlib, struct, sys, zlib
+          root = pathlib.Path(sys.argv[1])
+          case = sys.argv[2]
+          (root.parent / "Contents.json").write_text(json.dumps({"info": {"author": "xcode", "version": 1}}))
+          (root / "Contents.json").write_text(json.dumps({"images": [{"filename": "Icon.png",
+              "idiom": "universal", "platform": "ios", "size": "1024x1024"}],
+              "info": {"author": "xcode", "version": 1}}))
+          if case != "missing":
+              size = 1024 if case == "full" else 1
+              def chunk(kind, data):
+                  return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+              header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+              pixels = (b"\x00" + b"\x20\x6a\xab" * size) * size
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+              (root / "Icon.png").write_bytes(png)
+          PY
+            if [[ -f "$work/Sources/Assets.xcassets/AppIcon.appiconset/Icon.png" ]]; then
+              sips -g pixelWidth -g pixelHeight "$work/Sources/Assets.xcassets/AppIcon.appiconset/Icon.png" | tee "$evidence/$variant-dimensions.txt"
+            fi
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            status=0
+            xcodebuild -project "$work/QAIcon.xcodeproj" -target QAIcon -configuration Release \
+              -sdk iphoneos "OBJROOT=$tmp/$variant-obj" "SYMROOT=$tmp/$variant-sym" \
+              "CONFIGURATION_BUILD_DIR=$tmp/$variant-products" CODE_SIGNING_ALLOWED=NO build \
+              > "$evidence/$variant-build.log" 2>&1 || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant-build.log" "$tmp/$variant-products/QAIcon.app" <<'PY' | tee -a "$evidence/icon-build-comparison.jsonl"
+          import json, pathlib, re, sys
+          log = pathlib.Path(sys.argv[3]).read_text(errors="replace")
+          lines = [line.strip() for line in log.splitlines() if
+                   re.search(r"warning:|error:", line, re.I) and re.search(r"icon|pixel|dimension|asset", line, re.I)]
+          app = pathlib.Path(sys.argv[4])
+          print(json.dumps({"case": sys.argv[1], "xcodebuild_exit": int(sys.argv[2]),
+              "app_executable": (app / "QAIcon").is_file(), "asset_diagnostics": lines[:12]}))
+          PY
+          done
+      - name: Save dimension proof and reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcode-app-icon-diagnostics
+          path: evidence/
+          retention-days: 3
+
+
+
