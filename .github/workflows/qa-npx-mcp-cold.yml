@@ -1,0 +1,78 @@
+
+name: QA Dots standalone npx MCP cold and warm start
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-npx-mcp-cold' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Run the README npx entry point in an isolated home
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p npx-evidence "$s"/{home,tmp,config,cache,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          python3 - "$s" <<'PY'
+          import asyncio, json, os, pathlib, signal, sys, time
+          s = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C", "npm_config_cache": str(s/"cache"), "npm_config_userconfig": str(s/"user.npmrc"), "npm_config_globalconfig": str(s/"global.npmrc"), "npm_config_ignore_scripts": "true", "npm_config_fetch_retries": "0", "npm_config_fetch_timeout": "20000"}
+          for key in ("HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"):
+              if key in os.environ: clean[key] = os.environ[key]
+          async def probe(case):
+              start = time.monotonic()
+              row = {"case": case, "non_json_stdout_before_reply": 0}
+              p = await asyncio.create_subprocess_exec("npx", "-y", "@xenoci/box", "mcp", cwd=s/"project", env=clean, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+              msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "dots-qa", "version": "1"}}}
+              async def exchange():
+                  p.stdin.write((json.dumps(msg)+"\n").encode())
+                  await p.stdin.drain()
+                  for _ in range(20):
+                      l = await p.stdout.readline()
+                      if not l: raise EOFError()
+                      try:
+                          response = json.loads(l)
+                      except ValueError:
+                          row["non_json_stdout_before_reply"] += 1
+                          continue
+                      if response.get("id") == 1:
+                          return response
+                  raise ValueError("No initialize response")
+              try:
+                  response = await asyncio.wait_for(exchange(), 30)
+                  row["initialized"] = "result" in response
+                  row["server"] = response.get("result", {}).get("serverInfo")
+                  row["protocol"] = response.get("result", {}).get("protocolVersion")
+              except (EOFError, TimeoutError, ValueError, OSError) as ex:
+                  row["initialized"] = False
+                  row["error_type"] = type(ex).__name__
+              finally:
+                  row["reply_seconds"] = round(time.monotonic()-start, 2)
+                  p.stdin.close()
+                  try:
+                      await asyncio.wait_for(p.wait(), 3)
+                  except TimeoutError:
+                      try: os.killpg(p.pid, signal.SIGKILL)
+                      except ProcessLookupError: pass
+                      await p.wait()
+                  row["process_exit"] = p.returncode
+              print(json.dumps(row))
+              pathlib.Path("npx-evidence", case+".json").write_text(json.dumps(row, indent=2))
+          async def main():
+              for case in ("cold", "warm"):
+                  await probe(case)
+          asyncio.run(main())
+          PY
+      - name: Save initialization metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-npx-mcp-cold
+          path: npx-evidence/
+          retention-days: 3
+
