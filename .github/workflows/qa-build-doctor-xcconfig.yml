@@ -1,0 +1,94 @@
+
+name: QA Dots Xcode configuration include resolution
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcconfig:
+    if: github.head_ref == 'dots-qa-build-doctor-xcconfig' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare Build Doctor's project map with resolved Xcode settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          doctor="$PWD/public-skills/skills/ios-build-doctor/scripts/project_map.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/설정 파일" "$tmp/Sources"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QASettings
+          targets:
+            QASettings:
+              type: application
+              platform: iOS
+              sources: [Sources]
+              configFiles:
+                Debug: "설정 파일/Debug.xcconfig"
+                Release: "설정 파일/Release.xcconfig"
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+          schemes:
+            QAArchive:
+              build:
+                targets:
+                  QASettings: all
+              archive:
+                config: Release
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/Sources/App.swift"
+          cat > "$tmp/설정 파일/Common QA.xcconfig" <<'CFG'
+          QA_BUNDLE_ROOT = dev.xenobox.qa.configfixture
+          CFG
+          cat > "$tmp/설정 파일/Debug.xcconfig" <<'CFG'
+          #include "Common QA.xcconfig"
+          PRODUCT_BUNDLE_IDENTIFIER = $(QA_BUNDLE_ROOT).debug
+          IPHONEOS_DEPLOYMENT_TARGET = 17.0
+          CFG
+          cat > "$tmp/설정 파일/Release.xcconfig" <<'CFG'
+          #include "Common QA.xcconfig"
+          PRODUCT_BUNDLE_IDENTIFIER = $(QA_BUNDLE_ROOT).release
+          IPHONEOS_DEPLOYMENT_TARGET = 18.0
+          CFG
+          (cd "$tmp"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          status=0
+          python3 "$doctor" "$tmp" --json > "$evidence/doctor.json" 2> "$evidence/doctor.stderr" || status=$?
+          for cfg in Debug Release; do
+            xcodebuild -project "$tmp/QASettings.xcodeproj" -scheme QAArchive \
+              -configuration "$cfg" -sdk iphoneos -showBuildSettings -json \
+              > "$tmp/$cfg-settings.json" 2> "$evidence/$cfg-xcode.stderr"
+          done
+          python3 - "$tmp" "$evidence/doctor.json" "$status" <<'PY' | tee "$evidence/comparison.json"
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          safe = {}
+          for cfg in ("Debug", "Release"):
+              items = json.loads((root / f"{cfg}-settings.json").read_text())
+              value = next(i["buildSettings"] for i in items if i.get("target") == "QASettings")
+              safe[cfg] = {k: value.get(k) for k in ("PRODUCT_BUNDLE_IDENTIFIER", "IPHONEOS_DEPLOYMENT_TARGET")}
+          doctor = json.loads(pathlib.Path(sys.argv[2]).read_text())
+          app = doctor.get("app") or {}
+          print(json.dumps({"doctor_exit": int(sys.argv[3]), "doctor": {k: app.get(k) for k in
+                              ("configuration", "bundle_id", "minimum_ios", "schemes")},
+                            "xcode": safe}, indent=2))
+          assert safe["Debug"]["PRODUCT_BUNDLE_IDENTIFIER"] == "dev.xenobox.qa.configfixture.debug"
+          assert safe["Release"]["PRODUCT_BUNDLE_IDENTIFIER"] == "dev.xenobox.qa.configfixture.release"
+          PY
+      - name: Save only selected settings and doctor output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: build-doctor-xcconfig-resolution
+          path: evidence/
+          retention-days: 3
+
