@@ -1,0 +1,75 @@
+
+name: QA Dots ZIP listing versus extracted Unicode filename
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  zip-extraction-name:
+    if: github.head_ref == 'dots-qa-zip-extraction-name' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare extracted files from self-generated ZIP archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/readers.jsonl
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import unicodedata
+          import zipfile
+
+          def nfc(value):
+              return unicodedata.normalize("NFC", value)
+
+          with tempfile.TemporaryDirectory(prefix="qa-zip-readers-") as tmp:
+              root = pathlib.Path(tmp)
+              source = root / "bundle"
+              source.mkdir()
+              label = nfc("한글 결과.txt")
+              entry = source / label
+              entry.write_text("synthetic QA evidence", encoding="utf-8")
+              expected = "bundle/" + label
+              ditto_zip, portable_zip = root / "ditto.zip", root / "portable.zip"
+              subprocess.run(["ditto", "-c", "-k", "--keepParent", str(source), str(ditto_zip)],
+                             capture_output=True, check=True, timeout=20)
+              with zipfile.ZipFile(portable_zip, "w") as writer:
+                  writer.write(entry, expected)
+              for archive_type, archive in (("ditto", ditto_zip), ("portable", portable_zip)):
+                  for tool in ("python", "unzip", "tar"):
+                      target = root / (archive_type + "-" + tool)
+                      target.mkdir()
+                      if tool == "python":
+                          with zipfile.ZipFile(archive) as reader:
+                              reader.extractall(target)
+                          status = 0
+                      else:
+                          args = (["unzip", "-qq", str(archive), "-d", str(target)] if tool == "unzip"
+                                  else ["tar", "-xf", str(archive), "-C", str(target)])
+                          p = subprocess.run(args, capture_output=True, timeout=20,
+                                             env={**os.environ, "LC_ALL": "en_US.UTF-8"})
+                          status = p.returncode
+                      content_files = [p for p in target.rglob("*") if p.is_file()
+                                       and p.read_bytes() == b"synthetic QA evidence"]
+                      paths = [p.relative_to(target).as_posix() for p in content_files]
+                      same_name = any(nfc(name) == expected for name in paths)
+                      print(json.dumps({"case": archive_type, "reader": tool, "exit": status,
+                                        "contents_match": bool(content_files), "name_matches_nfc": same_name,
+                                        "fixture_paths": paths}, ensure_ascii=True))
+                      if archive_type == "portable" and tool == "python":
+                          assert status == 0 and same_name
+          PY
+      - name: Save actual extracted name comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-zip-extraction-name
+          path: evidence/
+          retention-days: 3
+
