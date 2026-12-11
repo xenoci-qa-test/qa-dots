@@ -1,0 +1,68 @@
+
+
+name: QA Dots Box numeric option errors in JSON mode
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  numeric-json-errors:
+    if: github.head_ref == 'dots-qa-box-numeric-json-errors' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare valid, zero and invalid numeric arguments
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          ditto "$PWD/qa-fixture/qa-ios-release" "$tmp/project"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          root = tmp / "project"
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          cli = str(tmp / "cli/node_modules/.bin/box")
+          for command in ("build", "test"):
+              h = subprocess.run([cli, command, "--help"], cwd=root, env=env, capture_output=True, text=True, timeout=15)
+              (out / f"{command}-help.txt").write_text(h.stdout, encoding="utf-8")
+              for flag in (["timeout"] if command == "build" else ["parallel"]):
+                  lines = [s.strip() for s in h.stdout.splitlines() if "--" + flag in s]
+                  for name, value in [("positive", "2"), ("zero", "0"), ("negative", "-1"), ("non-number", "abc")]:
+                      p = subprocess.run([cli, command, "--json", "--dry-run", f"--{flag}={value}"],
+                                         cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                      label = f"{command}-{flag}-{name}"
+                      (out / f"{label}.stdout").write_text(p.stdout, encoding="utf-8")
+                      (out / f"{label}.stderr").write_text(p.stderr, encoding="utf-8")
+                      try:
+                          data = json.loads(p.stdout)
+                      except ValueError:
+                          data = None
+                      plan = (data or {}).get("plan") or {}
+                      print(json.dumps({"case": label, "input": value, "option_help": lines, "exit": p.returncode,
+                                        "json": data is not None, "ok": (data or {}).get("ok"),
+                                        "error": (data or {}).get("error"), "warnings": plan.get("warnings"),
+                                        "stderr": p.stderr.splitlines()[:2]}))
+          PY
+      - name: Save local argument diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-numeric-json-diagnostics
+          path: evidence/
+          retention-days: 3
+
