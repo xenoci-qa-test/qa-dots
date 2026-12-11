@@ -1,0 +1,91 @@
+
+name: QA Dots Flutter Pods higher than Runner deployment target
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  flutter-podfile:
+    if: github.head_ref == 'dots-qa-flutter-pods-higher' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare CocoaPods, Xcode and the public Flutter diagnosis
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          helper="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/base/ios/Sources"
+          printf '%s\n' 'name: qa_flutter' 'dependencies:' '  flutter:' '    sdk: flutter' > "$tmp/base/pubspec.yaml"
+          cat > "$tmp/base/ios/project.yml" <<'YAML'
+          name: Runner
+          targets:
+            Runner:
+              type: application
+              platform: iOS
+              deploymentTarget: '18.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.flutterfixture
+          YAML
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/base/ios/Sources/App.swift"
+          (cd "$tmp/base/ios"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          pod --version | tee "$evidence/cocoapods-version.txt"
+          for variant in matching pods-higher; do
+            work="$tmp/$variant"
+            ditto "$tmp/base" "$work"
+            version=18.0
+            if [[ "$variant" == pods-higher ]]; then version=19.0; fi
+            printf "platform :ios, '%s'\n%s\n%s\n" "$version" "target 'Runner' do" "end" > "$work/ios/Podfile"
+            (cd "$work/ios"; xcodebuild -project Runner.xcodeproj -target Runner -configuration Release -sdk iphonesimulator -showBuildSettings -json) > "$evidence/$variant-xcode.json" 2> "$evidence/$variant-xcode.stderr"
+            (cd "$work/ios"; COCOAPODS_DISABLE_STATS=true pod ipc podfile-json Podfile) \
+              > "$evidence/$variant-cocoapods.json" 2> "$evidence/$variant-cocoapods.stderr"
+            status=0
+            python3 "$helper" "$work" --json > "$evidence/$variant-helper.json" \
+              2> "$evidence/$variant-helper.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant-cocoapods.json" "$evidence/$variant-helper.json" "$evidence/$variant-xcode.json" <<'PY' | tee -a "$evidence/comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              pods = json.load(f)
+          with open(sys.argv[4]) as f:
+              helper = json.load(f)
+          with open(sys.argv[5]) as f:
+              settings = json.load(f)
+          xcode_ios = [x["buildSettings"]["IPHONEOS_DEPLOYMENT_TARGET"]
+                       for x in settings if x.get("target") == "Runner"]
+          assert xcode_ios == ["18.0"], xcode_ios
+          def ios_platforms(value):
+              if isinstance(value, dict):
+                  for k, v in value.items():
+                      if k == "ios" and isinstance(v, str):
+                          yield v
+                      yield from ios_platforms(v)
+              elif isinstance(value, list):
+                  for item in value:
+                      yield from ios_platforms(item)
+          pod_ios = sorted(set(ios_platforms(pods)))
+          assert pod_ios == (["19.0"] if sys.argv[1] == "pods-higher" else ["18.0"]), pod_ios
+          print(json.dumps({"xcode_ios": xcode_ios, "case": sys.argv[1], "helper_exit": int(sys.argv[2]),
+             "cocoapods_ios": pod_ios,
+             "findings": [x for x in helper.get("findings", []) if x.get("check") == "flutter_deployment_target"]}))
+          PY
+          done
+      - name: Save comparison and synthetic Podfile diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: flutter-pods-higher-diagnostics
+          path: evidence/
+          retention-days: 3
+
