@@ -1,0 +1,77 @@
+
+name: QA Dots Box local source hash and Git metadata
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  local-source-hash:
+    if: github.head_ref == 'dots-qa-box-source-hash' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare dry-run source IDs against local Git trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          ditto "$PWD/qa-fixture/qa-ios-release" "$tmp/project"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          root = tmp / "project"
+          clean = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "GIT_CONFIG_NOSYSTEM": "1",
+                   "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          def git(*args):
+              return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=QA Fixture",
+                                     "-c", "user.email=qa@example.invalid", "-c", "commit.gpgsign=false", *args],
+                                    cwd=root, env=clean, check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+          git("init", "--quiet", "--template=", "-b", "qa-original")
+          git("add", "--", ".")
+          git("commit", "-qm", "Fixture")
+          source = sorted(root.rglob("*.swift"))[0]
+          original = source.read_bytes()
+          for case in ["baseline", "different-commit-same-tree", "uncommitted-edit", "restored"]:
+              if case == "different-commit-same-tree":
+                  git("switch", "-qc", "qa-alternate")
+                  git("commit", "--allow-empty", "-qm", "Metadata-only change")
+              if case == "uncommitted-edit":
+                  source.write_bytes(original + b"\n// QA fixture working-tree edit\n")
+              if case == "restored":
+                  source.write_bytes(original)
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json"],
+                                 cwd=root, env=clean, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{case}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{case}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              data = json.loads(p.stdout)
+              assert p.returncode == 0 and data.get("source_hash"), data
+              rel = source.relative_to(root).as_posix()
+              assert rel in data.get("files", []), rel
+              print(json.dumps({"case": case, "branch": git("branch", "--show-current"),
+                                "commit": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}"),
+                                "changed_file": rel, "file_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                                "source_hash": data["source_hash"], "file_count": len(data["files"])}))
+          PY
+      - name: Save local hash diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-local-source-hash-diagnostics
+          path: evidence/
+          retention-days: 3
+
