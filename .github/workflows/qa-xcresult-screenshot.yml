@@ -1,0 +1,107 @@
+
+name: QA Dots macOS XCTest failure PNG evidence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-screenshot:
+    if: github.head_ref == 'dots-qa-xcresult-screenshot' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Render a synthetic view and extract the failure PNG
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence/attachments"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import AppKit
+          import SwiftUI
+          import XCTest
+
+          final class AttachmentTests: XCTestCase {
+              @MainActor
+              func testFailureKeepsEvidence() throws {
+                  let view = Text("QA failure evidence")
+                      .font(.system(size: 24, weight: .semibold))
+                      .foregroundStyle(.white)
+                      .frame(width: 288, height: 144)
+                      .background(Color(red: 0.12, green: 0.33, blue: 0.62))
+                  let renderer = ImageRenderer(content: view)
+                  renderer.scale = 1
+                  let image = try XCTUnwrap(renderer.cgImage)
+                  let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+                  let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+                  attachment.name = "qa-failure-screenshot"
+                  attachment.lifetime = .keepAlways
+                  add(attachment)
+                  XCTFail("intentional-failure-for-evidence")
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          status=0
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$evidence/xcode-test.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status" | tee "$evidence/outcome.txt"
+          test "$status" -ne 0
+          test -d "$tmp/Result.xcresult"
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" \
+            --output-path "$evidence/attachments" | tee "$evidence/export.log"
+          python3 - "$evidence" <<'PY' | tee "$evidence/validation.txt"
+          import hashlib, json, struct, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          result = json.loads((evidence / "test-summary.json").read_bytes())
+          assert result["failedTests"] == 1, result
+          assert "intentional-failure-for-evidence" in json.dumps(result)
+          pngs = []
+          for path in (evidence / "attachments").rglob("*"):
+              if not path.is_file():
+                  continue
+              data = path.read_bytes()
+              if data.startswith(bytes.fromhex("89504e470d0a1a0a")) and data[12:16] == b"IHDR":
+                  width, height = struct.unpack(">II", data[16:24])
+                  pngs.append({"file": path.name, "width": width, "height": height,
+                               "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+          assert any(p["width"] == 288 and p["height"] == 144 for p in pngs), pngs
+          print(json.dumps({"failed_tests": result["failedTests"], "pngs": pngs}))
+          PY
+      - name: Save XCTest summary, attachment, and logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-failed-test-png
+          path: evidence/
+          retention-days: 3
+
