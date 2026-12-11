@@ -1,0 +1,61 @@
+
+name: QA Dots runner filesystem name equivalence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  filesystem-names:
+    if: github.head_ref == 'dots-qa-runner-filesystem-names' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Probe exclusive creation in temporary isolated directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/filesystem-names.jsonl
+          import json
+          import tempfile
+          import unicodedata
+          from pathlib import Path
+          nfc = unicodedata.normalize("NFC", "한글")
+          nfd = unicodedata.normalize("NFD", nfc)
+          cases = [
+              ("distinct-directories", "mobile/result.json", "desktop/result.json"),
+              ("case-only", "Report.json", "report.json"),
+              ("normalization-only", nfc + "/result.json", nfd + "/result.json"),
+          ]
+          for volume, location in [("workspace", "."), ("temporary", None)]:
+              with tempfile.TemporaryDirectory(prefix="qa-paths-", dir=location) as path:
+                  for label, first, second in cases:
+                      root = Path(path, label)
+                      left, right = root / first, root / second
+                      left.parent.mkdir(parents=True, exist_ok=True)
+                      left.write_bytes(b"first synthetic evidence")
+                      right.parent.mkdir(parents=True, exist_ok=True)
+                      try:
+                          with right.open("xb") as f:
+                              f.write(b"second synthetic evidence")
+                      except FileExistsError:
+                          created = False
+                      else:
+                          created = True
+                      first_preserved = left.read_bytes() == b"first synthetic evidence"
+                      assert first_preserved, label
+                      if label == "distinct-directories":
+                          assert created, label
+                      print(json.dumps({"case": label, "volume": volume, "second_created": created,
+                                        "same_file": left.samefile(right), "first_preserved": first_preserved},
+                                       ensure_ascii=True))
+          PY
+      - name: Save filesystem observations
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-runner-filesystem-names
+          path: evidence/
+          retention-days: 3
+
