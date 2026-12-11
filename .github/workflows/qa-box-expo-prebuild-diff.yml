@@ -1,0 +1,90 @@
+
+name: QA Dots Box preflight before and after Expo prebuild
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expo-generated-ios:
+    if: github.head_ref == 'dots-qa-box-expo-prebuild-diff' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Compare Box source diagnostics before and after iOS generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          cd "$tmp/project"
+          cat > package.json <<'JSON'
+          {"name":"qa-expo-prebuild","version":"1.0.0","private":true,"main":"expo/AppEntry",
+           "dependencies":{"expo":"54.0.38","expo-splash-screen":"31.0.13","react":"19.1.0","react-native":"0.81.5"}}
+          JSON
+          cat > app.json <<'JSON'
+          {"expo":{"name":"QA Expo","slug":"qa-expo","version":"1.2.0",
+            "ios":{"bundleIdentifier":"dev.xenobox.qa.expoconfig","buildNumber":"42",
+             "privacyManifests":{"NSPrivacyTracking":false,"NSPrivacyCollectedDataTypes":[],"NSPrivacyAccessedAPITypes":[]}},
+            "plugins":[["expo-splash-screen",{"backgroundColor":"#234567"}]]}}
+          JSON
+          printf 'import React from "react";\nexport default function App() { return null; }\n' > App.js
+          npm install --no-audit --no-fund --ignore-scripts --fetch-retries=0 \
+            --fetch-timeout=30000 > "$evidence/npm.log" 2>&1
+          npm install --prefix "$tmp/box" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/box-npm.log" 2>&1
+          preflight() {
+            local phase="$1" status=0
+            env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/box/node_modules/.bin/box" preflight --path "$tmp/project" --json \
+              > "$evidence/$phase-box.json" 2> "$evidence/$phase-box.stderr" || status=$?
+            printf '%s_box_exit=%s\n' "$phase" "$status" | tee -a "$evidence/box-exits.txt"
+            python3 - "$phase" "$status" "$evidence/$phase-box.json" <<'PY' | tee -a "$evidence/box-diagnostics.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              result = json.load(f)
+          print(json.dumps({"phase": sys.argv[1], "exit": int(sys.argv[2]),
+               "blocking": result.get("blocking"), "error": result.get("error"),
+               "rules": [x.get("rule") for x in result.get("findings", [])]}))
+          PY
+          }
+          test ! -e ios
+          preflight before
+          env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp" CI=1 EXPO_NO_TELEMETRY=1 \
+            HTTPS_PROXY="${HTTPS_PROXY:-}" HTTP_PROXY="${HTTP_PROXY:-}" NO_PROXY="${NO_PROXY:-}" \
+            https_proxy="${https_proxy:-}" http_proxy="${http_proxy:-}" no_proxy="${no_proxy:-}" \
+            "$tmp/project/node_modules/.bin/expo" prebuild --platform ios --no-install \
+            2>&1 | tee "$evidence/prebuild.log"
+          test -d ios
+          preflight after
+          python3 - "$evidence" <<'PY' | tee "$evidence/generated-resources.json"
+          import json, pathlib, plistlib, shutil, sys
+          root, evidence = pathlib.Path("ios"), pathlib.Path(sys.argv[1])
+          manifests = sorted(root.rglob("PrivacyInfo.xcprivacy"))
+          storyboards = sorted(root.rglob("SplashScreen.storyboard"))
+          info = []
+          for p in root.rglob("Info.plist"):
+              try:
+                  item = plistlib.loads(p.read_bytes())
+              except (ValueError, plistlib.InvalidFileException):
+                  continue
+              if "UILaunchStoryboardName" in item:
+                  info.append({"path": str(p), "launch_storyboard": item["UILaunchStoryboardName"]})
+          manifest_summary = [{"path": str(p), "data": plistlib.loads(p.read_bytes())} for p in manifests]
+          print(json.dumps({"privacy_manifests": manifest_summary, "splash_storyboards": list(map(str, storyboards)),
+                            "launch_references": info, "pods_installed": (root / "Pods").exists()}, indent=2))
+          if manifests: shutil.copyfile(manifests[0], evidence / "PrivacyInfo.xcprivacy")
+          assert manifests and storyboards and any(x["launch_storyboard"] == "SplashScreen" for x in info)
+          assert not (root / "Pods").exists()
+          PY
+      - name: Save synthetic generated resource evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-expo-prebuild-diff
+          path: evidence/
+          retention-days: 3
+
+
+
