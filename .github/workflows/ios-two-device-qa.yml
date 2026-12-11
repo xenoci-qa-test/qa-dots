@@ -1,0 +1,75 @@
+
+name: QA Dots iPhone and iPad first screen
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  ios-two-devices:
+    if: github.head_ref == 'dots-qa-ios-two-devices' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build once and capture both device families
+        working-directory: qa-ios-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/qa-two-devices.json"
+          python3 - <<'PY' > "$RUNNER_TEMP/qa-device-pair.txt"
+          import json, os
+          path = os.path.join(os.environ["RUNNER_TEMP"], "qa-two-devices.json")
+          for runtime, devices in reversed(list(json.load(open(path))["devices"].items())):
+              if ".iOS-" not in runtime:
+                  continue
+              choices = [next((d for d in devices if d["name"].startswith(family) and d.get("isAvailable")), None) for family in ("iPhone", "iPad")]
+              if all(choices):
+                  for family, d in zip(("iPhone", "iPad"), choices):
+                      print(f'{family}|{d["udid"]}|{d["name"]}|{runtime}')
+                  break
+          else:
+              raise SystemExit("No installed iOS runtime with both available device families")
+          PY
+          derived="$RUNNER_TEMP/qa-two-device-derived"
+          xcodebuild -project QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO build
+          app="$derived/Build/Products/Release-iphonesimulator/QADotsRelease.app"
+          shots="$RUNNER_TEMP/qa-two-device-shots"
+          mkdir -p "$shots"
+          while IFS='|' read -r family device model runtime; do
+            echo "$family $model $runtime"
+            xcrun simctl bootstatus "$device" -b
+            xcrun simctl ui "$device" appearance light
+            xcrun simctl install "$device" "$app"
+            xcrun simctl status_bar "$device" override --time "9:41"
+            container="$(xcrun simctl get_app_container "$device" dev.xenobox.qa.dots.release data)"
+            ready="$container/Documents/qa-render-ready.txt"
+            rm -f "$ready"
+            xcrun simctl launch --terminate-running-process "$device" dev.xenobox.qa.dots.release
+            for attempt in $(seq 1 25); do
+              if [ -s "$ready" ]; then break; fi
+              sleep 1
+            done
+            grep -Fqx 'QA TEXT' "$ready"
+            sleep 2
+            png="$shots/$family.png"
+            errors="$RUNNER_TEMP/qa-sim-screenshot-error.txt"
+            if ! xcrun simctl io "$device" screenshot "$png" 2>"$errors"; then
+              cat "$errors"
+              display="$(sed -nE 's/.*--display=([0-9]+).*\(primary\).*/\1/p' "$errors" | sed -n '1p')"
+              test -n "$display"
+              xcrun simctl io "$device" screenshot --display="$display" "$png"
+            fi
+            test -s "$png"
+            sips -g pixelWidth -g pixelHeight "$png"
+          done < "$RUNNER_TEMP/qa-device-pair.txt"
+      - name: Publish iPhone and iPad screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-ios-phone-tablet
+          path: ${{ runner.temp }}/qa-two-device-shots/*.png
+          if-no-files-found: warn
+          retention-days: 3
+
