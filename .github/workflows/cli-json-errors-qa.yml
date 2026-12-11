@@ -1,0 +1,61 @@
+
+name: QA Dots CLI JSON error formats
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-json-errors:
+    if: github.head_ref == 'dots-qa-cli-json-errors' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare error output from a clean CLI workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-json-errors"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          launcher="$s/npm/node_modules/@xenoci/box/bin/box.js"
+          boxqa() {
+            env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$launcher" "$@"
+          }
+          check() {
+            label="$1"; shift
+            code=0
+            boxqa "$@" > "$s/out/$label.stdout" 2> "$s/out/$label.stderr" || code=$?
+            printf '\n[QA] %s exit=%s\n' "$label" "$code"
+            python3 - "$s/out/$label" <<'PY'
+          import json, pathlib, sys
+          for name in ("stdout", "stderr"):
+              text = pathlib.Path(sys.argv[1] + "." + name).read_text().strip()
+              if not text:
+                  print(f"{name}: empty")
+                  continue
+              try:
+                  json.loads(text)
+              except ValueError:
+                  print(f"{name}: plain text: {text.splitlines()[0]}")
+              else:
+                  print(f"{name}: JSON: {text}")
+          PY
+          }
+          check version --version
+          check signed-out status --json
+          check invalid-option build --json --dry-run --qa-unknown-option
+          check invalid-platform build --json --dry-run --platform __qa_invalid__
+          check empty-project build --json --dry-run --path "$s/project"
+      - name: Publish error transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-json-error-transcripts
+          path: ${{ runner.temp }}/qa-cli-json-errors/out/
+          if-no-files-found: warn
+          retention-days: 3
+
