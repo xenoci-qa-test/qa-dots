@@ -1,0 +1,42 @@
+
+name: QA Dots installed Xcode and iOS simulator inventory
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.head_ref == 'dots-qa-runner-runtime-catalog' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read toolchain and simulator metadata without booting
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p runtime-evidence
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          def run(*args):
+              return subprocess.check_output(args, text=True, timeout=20).strip()
+          runtimes = json.loads(run("xcrun", "simctl", "list", "runtimes", "--json"))["runtimes"]
+          devices = json.loads(run("xcrun", "simctl", "list", "devices", "available", "--json"))["devices"]
+          ios = []
+          for entry in runtimes:
+              key = entry.get("identifier", "")
+              if ".iOS-" not in key:
+                  continue
+              names = sorted({d["name"] for d in devices.get(key, []) if d.get("name")})
+              ios.append({"version": entry.get("version"), "available": entry.get("isAvailable"), "device_names": names})
+          report = {"arch": run("uname", "-m"), "xcode": run("xcodebuild", "-version").splitlines(), "iphoneos_sdk": run("xcrun", "--sdk", "iphoneos", "--show-sdk-version"), "simulator_default_sdk": run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"), "ios_runtimes": ios}
+          pathlib.Path("runtime-evidence/inventory.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Publish version and model names only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-runner-runtime-catalog
+          path: runtime-evidence/inventory.json
+          retention-days: 3
+
