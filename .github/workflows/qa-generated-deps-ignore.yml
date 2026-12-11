@@ -1,0 +1,77 @@
+
+name: QA Dots generated dependency ignore semantics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  generated-deps-ignore:
+    if: github.head_ref == 'dots-qa-generated-deps-ignore' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare helper findings with git check-ignore
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git --version | tee evidence/git-version.txt
+          python3 - "$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py" <<'PY' | tee evidence/comparison.jsonl
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          cases = (
+              ("plain", "node_modules/\nios/Pods/\n", True),
+              ("root-anchored", "/node_modules/\n/ios/Pods/\n", True),
+              ("re-included", "node_modules/\nios/Pods/\n!node_modules/\n!ios/Pods/\n", False),
+          )
+          evidence = Path("evidence")
+          with tempfile.TemporaryDirectory() as tmp:
+              for label, patterns, expected in cases:
+                  root = Path(tmp, label)
+                  root.mkdir()
+                  subprocess.run(["git", "init", "--quiet", "--template=", str(root)], check=True)
+                  (root / ".gitignore").write_text(patterns, encoding="utf-8")
+                  (root / "pubspec.yaml").write_text("name: qa_ignore\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+                  (evidence / f"{label}.gitignore").write_text(patterns, encoding="utf-8")
+                  ignored = {}
+                  for directory in ("node_modules", "ios/Pods"):
+                      fixture = root / directory / "fixture.txt"
+                      fixture.parent.mkdir(parents=True)
+                      fixture.write_text("generated fixture\n", encoding="utf-8")
+                      rel = str(fixture.relative_to(root))
+                      cmd = ["git", "-C", str(root), "-c", "core.excludesFile=/dev/null", "check-ignore"]
+                      status = subprocess.run(cmd + ["-q", "--", rel], timeout=15).returncode
+                      assert status in (0, 1), status
+                      ignored[directory] = status == 0
+                      rule = subprocess.run(cmd + ["-v", "--", rel], capture_output=True, text=True, timeout=15)
+                      with (evidence / f"{label}-git-rules.txt").open("a", encoding="utf-8") as out:
+                          out.write(f"{rel}: exit={status} {rule.stdout}")
+                  assert all(value == expected for value in ignored.values()), (label, ignored)
+                  result = subprocess.run([sys.executable, sys.argv[1], str(root), "--json"],
+                                          capture_output=True, text=True, timeout=15)
+                  (evidence / f"{label}-helper.json").write_text(result.stdout, encoding="utf-8")
+                  (evidence / f"{label}-helper.stderr").write_text(result.stderr, encoding="utf-8")
+                  data = json.loads(result.stdout)
+                  checks = {x["file"]: x["status"] for x in data["findings"] if x["check"] == "generated_dependencies"}
+                  assert set(checks) == set(ignored), checks
+                  print(json.dumps({"case": label, "git_ignored": ignored, "helper": checks, "helper_exit": result.returncode}))
+          PY
+      - name: Save synthetic ignore-rule evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: generated-dependencies-ignore-diagnostics
+          path: evidence/
+          retention-days: 3
+
