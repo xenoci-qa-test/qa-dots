@@ -1,0 +1,72 @@
+
+name: QA Dots Box CLI preflight path modes
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  preflight-path:
+    if: github.head_ref == 'dots-qa-cli-preflight-path' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare preflight input paths without login or upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          fixture="$PWD/qa-fixture/qa-ios-release"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty" "$tmp/ipa/Payload"
+          xcodebuild -quiet -project "$fixture/QADotsRelease.xcodeproj" \
+            -scheme QADotsRelease -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$tmp/Derived" "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          test -x "$tmp/products/QADotsRelease.app/QADotsRelease"
+          ditto "$tmp/products/QADotsRelease.app" "$tmp/ipa/Payload/QADotsRelease.app"
+          (cd "$tmp/ipa"; zip -qry "$tmp/fixture.ipa" Payload)
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          export QA_BOX="$tmp/cli/node_modules/.bin/box" QA_HOME="$tmp/home"
+          cd "$tmp/empty"
+          python3 - "$evidence" "$fixture" "$tmp/fixture.ipa" <<'PY' | tee "$evidence/summary.json"
+          import json, os, pathlib, subprocess, sys
+          out = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": os.environ["QA_HOME"],
+                   "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          cases = [("help", ["--help"]), ("project", ["--path", sys.argv[2], "--json"]),
+                   ("ipa", ["--path", sys.argv[3], "--json"])]
+          results = {}
+          for label, args in cases:
+              try:
+                  p = subprocess.run([os.environ["QA_BOX"], "preflight", *args],
+                                     env=clean, capture_output=True, text=True, timeout=15)
+              except subprocess.TimeoutExpired:
+                  results[label] = {"timeout": True}
+                  continue
+              (out / f"{label}.stdout").write_text(p.stdout)
+              (out / f"{label}.stderr").write_text(p.stderr)
+              try:
+                  parsed = json.loads(p.stdout)
+                  keys = sorted(parsed) if isinstance(parsed, dict) else []
+              except ValueError:
+                  parsed = None
+                  keys = []
+              results[label] = {"exit": p.returncode, "json": parsed is not None,
+                                "json_keys": keys, "message": (p.stderr or p.stdout)[:350]}
+          print(json.dumps(results, ensure_ascii=False, indent=2))
+          PY
+      - name: Save help and sanitized local outputs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-input-paths
+          path: evidence/
+          retention-days: 3
+
