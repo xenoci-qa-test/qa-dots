@@ -1,0 +1,41 @@
+
+name: QA Dots iPhone first-screen artifact
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  ios-first-screen:
+    if: github.head_ref == 'dots-qa-ios-screen' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, launch, and capture the first screen
+        working-directory: qa-ios-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/qa-screen-devices.json"
+          device="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["devices"]; print(next(x["udid"] for k,xs in reversed(list(d.items())) if ".iOS-" in k for x in xs if x["name"].startswith("iPhone") and x.get("isAvailable")))' "$RUNNER_TEMP/qa-screen-devices.json")"
+          xcrun simctl bootstatus "$device" -b
+          derived="$RUNNER_TEMP/qa-screen-derived"
+          xcodebuild -project QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Release -sdk iphonesimulator -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO build
+          app="$derived/Build/Products/Release-iphonesimulator/QADotsRelease.app"
+          test -x "$app/QADotsRelease"
+          xcrun simctl install "$device" "$app"
+          xcrun simctl status_bar "$device" override --time "9:41"
+          xcrun simctl launch "$device" dev.xenobox.qa.dots.release
+          sleep 2
+          xcrun simctl io "$device" screenshot "$RUNNER_TEMP/qa-first-screen.png"
+          test -s "$RUNNER_TEMP/qa-first-screen.png"
+          sips -g pixelWidth -g pixelHeight "$RUNNER_TEMP/qa-first-screen.png"
+      - name: Publish screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-ios-first-screen
+          path: ${{ runner.temp }}/qa-first-screen.png
+          if-no-files-found: error
+          retention-days: 3
+
