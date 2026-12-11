@@ -1,0 +1,70 @@
+
+name: QA Dots Apple TV SpriteKit app
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  tvos-build:
+    if: github.head_ref == 'dots-qa-tvos-spritekit' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Build a small unsigned tvOS game fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          xcrun --sdk appletvos --show-sdk-version 2>&1 | tee "$evidence/sdk.txt"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QATVGame
+          targets:
+            QATVGame:
+              type: application
+              platform: tvOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.tvgame
+                  GENERATE_INFOPLIST_FILE: YES
+                  TARGETED_DEVICE_FAMILY: 3
+          YAML
+          cat > "$tmp/Sources/QATVGame.swift" <<'SWIFT'
+          import SwiftUI
+          import SpriteKit
+          @main struct QATVGame: App {
+              var body: some Scene {
+                  WindowGroup { SpriteView(scene: Self.scene()) }
+              }
+              static func scene() -> SKScene {
+                  let scene = SKScene(size: CGSize(width: 1920, height: 1080))
+                  let label = SKLabelNode(text: "QA Apple TV")
+                  label.position = CGPoint(x: 960, y: 540)
+                  scene.addChild(label)
+                  return scene
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -quiet -project QATVGame.xcodeproj -target QATVGame \
+            -configuration Release -sdk appletvos "CONFIGURATION_BUILD_DIR=$tmp/products" \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/build.log"
+          app="$tmp/products/QATVGame.app"
+          test -x "$app/QATVGame"
+          xcrun vtool -show-build "$app/QATVGame" | tee "$evidence/platform.txt"
+          grep -Eq 'platform[[:space:]]+TVOS$' "$evidence/platform.txt"
+          plutil -extract UIDeviceFamily.0 raw -o - "$app/Info.plist" | tee "$evidence/device-family.txt"
+          grep -qx '3' "$evidence/device-family.txt"
+      - name: Save tvOS binary metadata and build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: tvos-spritekit-build
+          path: evidence/
+          retention-days: 3
+
