@@ -1,0 +1,85 @@
+
+name: QA Dots signing checker app extension identifiers
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  extension-ids:
+    if: github.head_ref == 'dots-qa-signing-extension-identifiers' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare related and unrelated widget bundle IDs without signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          script="$PWD/public-skills/skills/ios-signing-check/scripts/check_signing.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/empty-profiles" "$tmp/home"
+          for variant in related unrelated near-prefix; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Host" "$work/Widget"
+            case "$variant" in
+              related) ext=dev.xenobox.qa.extfixture.widget ;;
+              unrelated) ext=dev.xenobox.qa.other.widget ;;
+              near-prefix) ext=dev.xenobox.qa.extfixture2.widget ;;
+            esac
+            cat > "$work/project.yml" <<YAML
+          name: QAExtension
+          targets:
+            QAExtension:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Host]
+              dependencies:
+                - target: QAWidget
+                  embed: true
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.extfixture
+                  DEVELOPMENT_TEAM: QA00000000
+            QAWidget:
+              type: app-extension
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Widget]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: $ext
+                  DEVELOPMENT_TEAM: QA00000000
+          schemes:
+            QAExtension:
+              build:
+                targets:
+                  QAExtension: all
+          YAML
+            printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$work/Host/App.swift"
+            printf 'import WidgetKit\n' > "$work/Widget/Widget.swift"
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-generate.log" 2>&1
+            status=0
+            env -i PATH="$PATH" HOME="$tmp/home" LC_ALL=C python3 "$script" "$work" \
+              --scheme QAExtension --configuration Release --profiles-dir "$tmp/empty-profiles" --json \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s bundle_id=%s\n' "$variant" "$status" "$ext"
+            python3 -m json.tool "$evidence/$variant.json"
+          done
+      - name: Save diagnostics for synthetic app and extension IDs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-signing-extension-identifiers
+          path: evidence/
+          retention-days: 3
+
