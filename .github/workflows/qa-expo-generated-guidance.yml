@@ -1,0 +1,79 @@
+
+name: QA Dots Expo guidance after iOS generation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expo-generated-ios:
+    if: github.head_ref == 'dots-qa-expo-generated-guidance' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare Expo guidance before and after native project generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          helper="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          cd "$tmp/project"
+          cat > package.json <<'JSON'
+          {"name":"qa-expo-prebuild","version":"1.0.0","private":true,"main":"expo/AppEntry",
+           "dependencies":{"expo":"54.0.38","expo-splash-screen":"31.0.13","react":"19.1.0","react-native":"0.81.5"}}
+          JSON
+          cat > app.json <<'JSON'
+          {"expo":{"name":"QA Expo","slug":"qa-expo","version":"1.2.0",
+            "ios":{"bundleIdentifier":"dev.xenobox.qa.expoconfig","buildNumber":"42",
+             "privacyManifests":{"NSPrivacyTracking":false,"NSPrivacyCollectedDataTypes":[],"NSPrivacyAccessedAPITypes":[]}},
+            "plugins":[["expo-splash-screen",{"backgroundColor":"#234567"}]]}}
+          JSON
+          printf 'import React from "react";\nexport default function App() { return null; }\n' > App.js
+          npm install --no-audit --no-fund --ignore-scripts --fetch-retries=0 \
+            --fetch-timeout=30000 > "$evidence/npm.log" 2>&1
+          test ! -e ios
+          python3 "$helper" "$tmp/project" --json > "$evidence/before.json"
+          env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp" CI=1 EXPO_NO_TELEMETRY=1 \
+            HTTPS_PROXY="${HTTPS_PROXY:-}" HTTP_PROXY="${HTTP_PROXY:-}" NO_PROXY="${NO_PROXY:-}" \
+            https_proxy="${https_proxy:-}" http_proxy="${http_proxy:-}" no_proxy="${no_proxy:-}" \
+            "$tmp/project/node_modules/.bin/expo" prebuild --platform ios --no-install \
+            2>&1 | tee "$evidence/prebuild.log"
+          test -d ios
+          python3 "$helper" "$tmp/project" --json > "$evidence/after.json"
+          bundle_rc=0
+          (cd ios; env -i PATH="$PATH" HOME="$tmp/home" BUNDLE_IGNORE_CONFIG=1 bundle exec pod --version) > "$evidence/bundler.log" 2>&1 || bundle_rc=$?
+          python3 - "$evidence" "$bundle_rc" <<'PY' | tee "$evidence/comparison.json"
+          import json
+          import pathlib
+          import sys
+          p = pathlib.Path(sys.argv[1])
+          before = json.loads((p / "before.json").read_text())
+          after = json.loads((p / "after.json").read_text())
+          ts = pathlib.Path.cwd()
+          podfile = (ts / "ios/Podfile").is_file()
+          assert podfile
+          print(json.dumps({
+              "before_stack": before["stack"], "after_stack": after["stack"],
+              "before_mac": before["steps"][2]["on_mac"], "after_mac": after["steps"][2]["on_mac"],
+              "generated_podfile": podfile,
+              "gemfile_exists": any((d / "Gemfile").is_file() for d in [ts, ts / "ios"]),
+              "bundle_exec_version_exit": int(sys.argv[2]),
+              "bundle_exec_version_message": (p / "bundler.log").read_text().strip(),
+          }))
+          PY
+      - name: Save Expo guidance comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: expo-generated-guidance-diagnostics
+          path: evidence/
+          retention-days: 3
+
