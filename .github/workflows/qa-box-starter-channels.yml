@@ -1,0 +1,73 @@
+
+name: QA Dots Box starter diagnostics by published channel
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  channel-check:
+    if: github.head_ref == 'dots-qa-box-starter-channels' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Record npm tags and compare starter help against the preflight tip
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          npm view @xenoci/box dist-tags --json --fetch-retries=0 --fetch-timeout=30000 | tee "$evidence/dist-tags.json"
+          cat > "$tmp/project/project.yml" <<'YAML'
+          name: QAChannelApp
+          targets:
+            QAChannelApp:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.channelapp
+          YAML
+          mkdir -p "$tmp/project/Sources"
+          printf 'import SwiftUI\n@main struct QAApp: App { var body: some Scene { WindowGroup { Text("QA") } } }\n' > "$tmp/project/Sources/App.swift"
+          (cd "$tmp/project"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          for v in 0.2.13 0.2.14; do
+            npm install --prefix "$tmp/$v" --no-audit --no-fund --ignore-scripts \
+              --fetch-retries=0 --fetch-timeout=30000 "@xenoci/box@$v" > "$evidence/$v-npm.log" 2>&1
+          done
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/channel-comparison.json"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          tags = json.loads((evidence / "dist-tags.json").read_text())
+          matrix = []
+          for version in ("0.2.13", "0.2.14"):
+              row = {"version": version, "registry_tags": sorted(k for k, v in tags.items() if v == version)}
+              for name, args in [("preflight", ["preflight", "--path", str(tmp / "project"), "--json"]),
+                                 ("new_help", ["new", "ios", "--help"]), ("setup_help", ["setup", "--help"])]:
+                  try:
+                      p = subprocess.run([str(tmp / version / "node_modules/.bin/box"), *args],
+                          env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                               "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}, cwd=tmp,
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                  except subprocess.TimeoutExpired:
+                      row[name] = {"timeout": True}
+                      continue
+                  (evidence / f"{version}-{name}.stdout").write_text(p.stdout)
+                  (evidence / f"{version}-{name}.stderr").write_text(p.stderr)
+                  row[name] = {"exit": p.returncode, "mentions_new_ios": "box new ios" in (p.stdout + p.stderr),
+                               "first_line": next(iter((p.stderr or p.stdout).splitlines()), "")[:260]}
+              matrix.append(row)
+          print(json.dumps({"dist_tags": tags, "matrix": matrix}, indent=2))
+          PY
+      - name: Save public tag and local command comparisons
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-starter-release-channel-comparison
+          path: evidence/
+          retention-days: 3
+
