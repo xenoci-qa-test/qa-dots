@@ -1,0 +1,38 @@
+
+name: QA Dots matrix sibling survives intentional failure
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  matrix-evidence:
+    if: github.head_ref == 'dots-qa-matrix-fail-fast-off' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [intentional-fail, passing-control]
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Write per-leg evidence then return the intended result
+        shell: bash
+        env:
+          CASE_LABEL: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf 'qa matrix result=%s\n' "$CASE_LABEL" | tee evidence/result.txt
+          if [[ "$CASE_LABEL" == intentional-fail ]]; then
+            printf '%s\n' 'Intentional QA exit 23; sibling should not cancel.'
+            exit 23
+          fi
+      - name: Publish evidence on success or failure
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-fail-fast-off-${{ matrix.leg }}
+          path: evidence/result.txt
+          if-no-files-found: error
+          retention-days: 3
+
