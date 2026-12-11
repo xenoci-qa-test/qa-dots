@@ -1,0 +1,62 @@
+
+name: QA Dots CLI repeatable project setup
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-setup-repeat:
+    if: github.head_ref == 'dots-qa-cli-setup-repeat' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run project-only setup twice and compare file bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-setup-repeat"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          mkdir -p "$s/project/.cursor/rules"
+          printf '%s\n' '# Existing AGENTS' 'SYNTHETIC QA TEAM NOTE' > "$s/project/AGENTS.md"
+          printf '%s\n' '# Existing CLAUDE' 'SYNTHETIC QA CLAUDE NOTE' > "$s/project/CLAUDE.md"
+          printf '%s\n' 'SYNTHETIC QA CURSOR NOTE' > "$s/project/.cursor/rules/user-rule.mdc"
+          cd "$s/project"
+          boxqa() {
+            env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$s/npm/node_modules/@xenoci/box/bin/box.js" "$@"
+          }
+          snapshot() {
+            python3 - <<'PY'
+          import hashlib, pathlib
+          for p in sorted(pathlib.Path(".").rglob("*")):
+              if p.is_file():
+                  print(hashlib.sha256(p.read_bytes()).hexdigest(), p.as_posix())
+          PY
+          }
+          snapshot > "$s/out/before.sha256"
+          boxqa setup --project > "$s/out/first.txt" 2>&1
+          snapshot > "$s/out/first.sha256"
+          boxqa setup --project > "$s/out/second.txt" 2>&1
+          snapshot > "$s/out/second.sha256"
+          cat "$s/out/first.txt" "$s/out/second.txt"
+          grep -qx 'SYNTHETIC QA TEAM NOTE' AGENTS.md
+          grep -qx 'SYNTHETIC QA CLAUDE NOTE' CLAUDE.md
+          grep -qx 'SYNTHETIC QA CURSOR NOTE' .cursor/rules/user-rule.mdc
+          if diff -u "$s/out/first.sha256" "$s/out/second.sha256"; then
+            echo '[QA] Second setup produced no byte changes'
+          else
+            echo '[QA] Second setup changed one or more files'; exit 1
+          fi
+      - name: Publish hash and setup transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-setup-repeat-transcripts
+          path: ${{ runner.temp }}/qa-cli-setup-repeat/out/
+          if-no-files-found: warn
+          retention-days: 3
+
