@@ -1,0 +1,67 @@
+
+name: QA Dots already tracked generated dependencies
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  generated-deps-tracked:
+    if: github.head_ref == 'dots-qa-generated-deps-tracked' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Check generated files added before the ignore rule
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - "$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py" <<'PY' | tee evidence/comparison.jsonl
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          evidence = Path("evidence")
+          files = ["node_modules/fixture.txt", "ios/Pods/fixture.txt"]
+          with tempfile.TemporaryDirectory() as tmp:
+              for case in ("ignored-untracked", "already-tracked"):
+                  root = Path(tmp, case)
+                  root.mkdir()
+                  git = ["git", "-C", str(root), "-c", "core.excludesFile=/dev/null"]
+                  subprocess.run(git + ["init", "--quiet", "--template="], check=True)
+                  (root / "pubspec.yaml").write_text("name: qa_deps\ndependencies:\n  flutter:\n    sdk: flutter\n", encoding="utf-8")
+                  for name in files:
+                      path = root / name
+                      path.parent.mkdir(parents=True)
+                      path.write_text("synthetic generated dependency\n", encoding="utf-8")
+                  if case == "already-tracked":
+                      subprocess.run(git + ["add", "--", *files], check=True)
+                  (root / ".gitignore").write_text("node_modules/\nios/Pods/\n", encoding="utf-8")
+                  tracked = subprocess.check_output(git + ["ls-files", "--cached", "--", *files], text=True).splitlines()
+                  assert sorted(tracked) == (sorted(files) if case == "already-tracked" else []), tracked
+                  status = subprocess.check_output(git + ["status", "--porcelain", "--ignored", "--", *files], text=True)
+                  (evidence / f"{case}-git-status.txt").write_text(status, encoding="utf-8")
+                  run = subprocess.run([sys.executable, sys.argv[1], str(root), "--json"],
+                                       capture_output=True, text=True, timeout=15)
+                  (evidence / f"{case}-helper.json").write_text(run.stdout, encoding="utf-8")
+                  (evidence / f"{case}-helper.stderr").write_text(run.stderr, encoding="utf-8")
+                  findings = [x for x in json.loads(run.stdout)["findings"] if x["check"] == "generated_dependencies"]
+                  assert {x["file"] for x in findings} == {"node_modules", "ios/Pods"}, findings
+                  print(json.dumps({"case": case, "git_tracked": tracked, "helper": findings, "helper_exit": run.returncode}))
+          PY
+      - name: Save index comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: generated-dependencies-tracked-diagnostics
+          path: evidence/
+          retention-days: 3
+
