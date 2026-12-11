@@ -1,0 +1,76 @@
+
+name: QA Dots Box source identity versus modification time
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  source-mtime:
+    if: github.head_ref == 'dots-qa-box-source-mtime' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare source IDs for timestamps and equal-size edits
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" "$PWD/qa-fixture/qa-ios-release" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          tmp, out, fixture = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          import hashlib
+          root = tmp / "mtime"
+          shutil.copytree(fixture, root)
+          source = root / "QAMtimeFixture.swift"
+          payload_a = b"// QA fixture A\n"
+          payload_b = b"// QA fixture B\n"
+          assert len(payload_a) == len(payload_b)
+          outcomes = {}
+          for label, data, timestamp in [
+              ("original", payload_a, 1577836800),
+              ("mtime-only", payload_a, 1609459200),
+              ("same-mtime-same-size-edit", payload_b, 1609459200),
+              ("restore", payload_a, 1577836800),
+          ]:
+              source.write_bytes(data)
+              os.utime(source, (timestamp, timestamp))
+              st = source.stat()
+              assert st.st_mtime == timestamp and st.st_size == len(data)
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json"],
+                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{label}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{label}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              reply = json.loads(p.stdout)
+              assert p.returncode == 0 and source.name in reply.get("files", []) and reply.get("source_hash")
+              outcomes[label] = reply["source_hash"]
+              print(json.dumps({"case": label, "mtime": st.st_mtime, "bytes": st.st_size,
+                                "file_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                                "source_hash": outcomes[label]}))
+          print(json.dumps({"mtime_only_keeps_source_id": outcomes["original"] == outcomes["mtime-only"],
+                            "same_mtime_edit_changes_source_id": outcomes["mtime-only"] != outcomes["same-mtime-same-size-edit"],
+                            "restore_keeps_original_source_id": outcomes["original"] == outcomes["restore"]}))
+          PY
+      - name: Save local source timestamp evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-box-source-mtime
+          path: evidence/
+          retention-days: 3
+
