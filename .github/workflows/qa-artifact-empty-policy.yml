@@ -1,0 +1,71 @@
+
+name: QA Dots artifact behavior when no files match
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  artifact-empty-policy:
+    if: github.head_ref == 'dots-qa-artifact-empty-policy' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Prepare empty and nonempty synthetic paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p empty control
+          printf '%s\n' 'qa evidence' > control/result.txt
+      - id: warn_empty
+        name: Warn when empty
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-empty-warn
+          path: empty/*.txt
+          if-no-files-found: warn
+      - id: ignore_empty
+        name: Ignore when empty
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-empty-ignore
+          path: empty/*.txt
+          if-no-files-found: ignore
+      - id: error_empty
+        name: Fail this step when empty
+        continue-on-error: true
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-empty-error
+          path: empty/*.txt
+          if-no-files-found: error
+      - id: upload_control
+        name: Upload one actual control file
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-nonempty-control
+          path: control/result.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: Compare outcomes and emitted artifact IDs
+        shell: bash
+        env:
+          WARN_OUTCOME: ${{ steps.warn_empty.outcome }}
+          WARN_ID: ${{ steps.warn_empty.outputs.artifact-id }}
+          IGNORE_OUTCOME: ${{ steps.ignore_empty.outcome }}
+          IGNORE_ID: ${{ steps.ignore_empty.outputs.artifact-id }}
+          ERROR_OUTCOME: ${{ steps.error_empty.outcome }}
+          ERROR_CONCLUSION: ${{ steps.error_empty.conclusion }}
+          ERROR_ID: ${{ steps.error_empty.outputs.artifact-id }}
+          CONTROL_ID: ${{ steps.upload_control.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          printf 'warn=%s warn_id=%s ignore=%s ignore_id=%s error=%s error_conclusion=%s error_id=%s control_id=%s\n' \
+            "$WARN_OUTCOME" "$WARN_ID" "$IGNORE_OUTCOME" "$IGNORE_ID" "$ERROR_OUTCOME" "$ERROR_CONCLUSION" "$ERROR_ID" "$CONTROL_ID"
+          test "$WARN_OUTCOME" = success
+          test "$IGNORE_OUTCOME" = success
+          test "$ERROR_OUTCOME" = failure
+          test "$ERROR_CONCLUSION" = success
+          test -z "$WARN_ID$IGNORE_ID$ERROR_ID"
+          test -n "$CONTROL_ID"
+
