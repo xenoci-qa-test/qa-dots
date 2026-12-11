@@ -1,0 +1,49 @@
+
+name: QA Dots macOS universal binary on Apple Silicon
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-macos-universal' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 70f1ec45bd094f675088e59156dd1ceedcca2a2f
+          persist-credentials: false
+          path: qa-fixture
+      - name: Compare Release default and explicit dual architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p universal-evidence
+          python3 - <<'PY'
+          import json, pathlib, subprocess, tempfile
+          project = pathlib.Path("qa-fixture/qa-ios-release/QADotsRelease.xcodeproj").resolve()
+          out = pathlib.Path("universal-evidence")
+          with tempfile.TemporaryDirectory() as tmp:
+              for label, extra in [("release-default",[]),("release-dual",["ARCHS=arm64 x86_64","ONLY_ACTIVE_ARCH=NO"])]:
+                  dd = pathlib.Path(tmp)/label
+                  cmd = ["xcodebuild","-quiet","-project",str(project),"-scheme","QADotsRelease","-configuration","Release","-destination","generic/platform=macOS","-derivedDataPath",str(dd),"CODE_SIGNING_ALLOWED=NO"] + extra + ["build"]
+                  p = subprocess.run(cmd,capture_output=True,text=True,timeout=100)
+                  log = (p.stdout+"\n"+p.stderr).replace(tmp,"<qa-tmp>")
+                  (out/(label+".log")).write_text(log)
+                  binary = dd/"Build/Products/Release/QADotsRelease.app/Contents/MacOS/QADotsRelease"
+                  archs = None
+                  if binary.is_file():
+                      archs = subprocess.check_output(["lipo","-archs",str(binary)],text=True,timeout=8).split()
+                  report = {"case":label,"exit":p.returncode,"slices":archs,"errors":[l.strip() for l in log.splitlines() if "error:" in l.lower()][:6]}
+                  print(json.dumps(report))
+                  (out/(label+".json")).write_text(json.dumps(report,indent=2))
+          PY
+      - name: Save architecture evidence, not app binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-macos-universal
+          path: universal-evidence/
+          retention-days: 3
+
