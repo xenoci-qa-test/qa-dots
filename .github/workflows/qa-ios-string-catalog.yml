@@ -1,0 +1,78 @@
+
+name: QA Dots compiled iOS string catalog
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  string-catalog:
+    if: github.head_ref == 'dots-qa-ios-string-catalog' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compile an Xcode string catalog into English and Korean app resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QACatalog
+          options:
+            developmentLanguage: en
+          targets:
+            QACatalog:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.stringcatalog
+                  GENERATE_INFOPLIST_FILE: YES
+          YAML
+          cat > "$tmp/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QACatalogApp: App {
+              var body: some Scene { WindowGroup { Text("qa_welcome") } }
+          }
+          SWIFT
+          cat > "$tmp/Sources/Localizable.xcstrings" <<'JSON'
+          {
+            "sourceLanguage": "en",
+            "strings": {
+              "qa_welcome": {
+                "extractionState": "manual",
+                "localizations": {
+                  "en": { "stringUnit": { "state": "translated", "value": "Welcome, QA!" } },
+                  "ko": { "stringUnit": { "state": "translated", "value": "환영합니다, QA! 💡" } }
+                }
+              }
+            },
+            "version": "1.0"
+          }
+          JSON
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -project QACatalog.xcodeproj -target QACatalog -configuration Release \
+            -sdk iphoneos "OBJROOT=$tmp/Obj" "SYMROOT=$tmp/Sym" \
+            "CONFIGURATION_BUILD_DIR=$tmp/products" CODE_SIGNING_ALLOWED=NO build \
+            > "$evidence/build.log" 2>&1
+          app="$tmp/products/QACatalog.app"
+          test -x "$app/QACatalog"
+          grep -E 'CompileXCStrings|xcstringstool' "$evidence/build.log" | sed -n '1,8p' | tee "$evidence/compiler-step.log"
+          for lang in en ko; do
+            plutil -extract qa_welcome raw -o - "$app/$lang.lproj/Localizable.strings" | tee "$evidence/$lang-value.txt"
+          done
+          grep -Fxq 'Welcome, QA!' "$evidence/en-value.txt"
+          grep -Fxq '환영합니다, QA! 💡' "$evidence/ko-value.txt"
+      - name: Save compile and compiled localization evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-xcstrings-compiled-locales
+          path: evidence/
+          retention-days: 3
+
