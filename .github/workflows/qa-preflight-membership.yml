@@ -1,0 +1,91 @@
+
+name: QA Dots Box preflight privacy target membership
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  membership:
+    if: github.head_ref == 'dots-qa-preflight-membership' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 7
+    steps:
+      - name: Compare source-only and bundled manifests in Box local preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          for variant in included source-only; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources" "$work/Resources"
+            cat > "$work/project.yml" <<'YAML'
+          name: QAMembership
+          targets:
+            QAMembership:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources:
+                - Sources
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.membership
+          YAML
+            if [[ "$variant" == included ]]; then
+              python3 - "$work/project.yml" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          p.write_text(p.read_text().replace("      - Sources\n",
+              "      - Sources\n      - path: Resources/PrivacyInfo.xcprivacy\n        buildPhase: resources\n"))
+          PY
+            fi
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAApp: App {
+              var body: some Scene { WindowGroup { Text("QA") } }
+          }
+          SWIFT
+            python3 - "$work/Resources/PrivacyInfo.xcprivacy" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "wb") as f:
+              plistlib.dump({"NSPrivacyTracking": False, "NSPrivacyCollectedDataTypes": [],
+                             "NSPrivacyAccessedAPITypes": []}, f)
+          PY
+            (cd "$work"; xcodegen generate) 2>&1 | tee "$evidence/$variant-gen.log"
+            xcodebuild -quiet -project "$work/QAMembership.xcodeproj" -target QAMembership \
+              -configuration Release -sdk iphoneos "CONFIGURATION_BUILD_DIR=$work/products" \
+              CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$evidence/$variant-build.log"
+            if [[ "$variant" == included ]]; then
+              test -f "$work/products/QAMembership.app/PrivacyInfo.xcprivacy"
+            else
+              test ! -e "$work/products/QAMembership.app/PrivacyInfo.xcprivacy"
+            fi
+            mv "$work/products" "$tmp/$variant-products"
+            status=0
+            (cd "$tmp/empty"; env -i PATH="$PATH" HOME="$tmp/home" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/cli/node_modules/.bin/box" preflight --path "$work" --json) \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            printf '%s_exit=%s\n' "$variant" "$status" | tee -a "$evidence/exits.txt"
+            python3 - "$variant" "$evidence/$variant.json" <<'PY' | tee -a "$evidence/membership-comparison.jsonl"
+          import json, sys
+          with open(sys.argv[2]) as f:
+              result = json.load(f)
+          findings = result.get("findings", [])
+          print(json.dumps({"case": sys.argv[1], "privacy_findings": [x for x in findings
+                if "privacy" in x.get("rule", "").lower()]}))
+          PY
+          done
+      - name: Save local reports and build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-privacy-membership
+          path: evidence/
+          retention-days: 3
+
