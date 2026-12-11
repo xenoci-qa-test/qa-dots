@@ -1,0 +1,67 @@
+
+name: QA Dots pre-merge artifact path collision check
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  merge-path-collision-check:
+    if: github.head_ref == 'dots-qa-artifact-path-collision-check' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check names in synthetic archives without extracting
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/path-checks.jsonl
+          import io
+          import json
+          import unicodedata
+          import zipfile
+
+          def archive(name):
+              result = io.BytesIO()
+              with zipfile.ZipFile(result, "w") as out:
+                  out.writestr(name, "synthetic QA evidence")
+              return result.getvalue()
+
+          def collisions(blobs):
+              seen = {}
+              findings = []
+              for index, blob in enumerate(blobs):
+                  with zipfile.ZipFile(io.BytesIO(blob)) as source:
+                      for entry in source.infolist():
+                          if entry.is_dir():
+                              continue
+                          key = unicodedata.normalize("NFC", entry.filename.casefold())
+                          if key in seen:
+                              previous = seen[key]
+                              findings.append({"first": previous[1], "second": entry.filename,
+                                               "archives": [previous[0], index]})
+                          else:
+                              seen[key] = (index, entry.filename)
+              return findings
+
+          korean = unicodedata.normalize("NFC", "한글")
+          checks = [
+              ("separate-folders", "mobile/result.json", "desktop/result.json", False),
+              ("exact-overlap", "result.json", "result.json", True),
+              ("case-only", "Result.json", "result.json", True),
+              ("normalization-only", korean + "/result.json", unicodedata.normalize("NFD", korean) + "/result.json", True),
+          ]
+          for label, left, right, expected in checks:
+              findings = collisions([archive(left), archive(right)])
+              print(json.dumps({"case": label, "collision": bool(findings), "findings": findings}, ensure_ascii=True))
+              assert bool(findings) == expected, label
+          PY
+      - name: Save collision-check evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-artifact-path-collision-checks
+          path: evidence/
+          retention-days: 3
+
