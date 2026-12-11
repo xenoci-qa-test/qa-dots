@@ -1,0 +1,60 @@
+
+name: QA Dots result identity match across commit and attempt
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  result-identity:
+    if: github.head_ref == 'dots-qa-artifact-result-identity' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare complete synthetic results with the current run identity
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - <<'PY' | tee evidence/identity-check.jsonl
+          import io
+          import json
+          import os
+          import re
+          import zipfile
+
+          reference = {"head_sha": os.environ["PR_HEAD_SHA"], "run_id": os.environ["GITHUB_RUN_ID"],
+                       "attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+          assert re.fullmatch(r"[0-9a-f]{40}", reference["head_sha"])
+          another_sha = ("0" if reference["head_sha"][0] != "0" else "1") + reference["head_sha"][1:]
+          cases = [
+              ("current", reference, []),
+              ("other-commit", {**reference, "head_sha": another_sha}, ["head_sha"]),
+              ("same-commit-other-run", {**reference, "run_id": str(int(reference["run_id"]) + 1)}, ["run_id"]),
+              ("same-run-other-attempt", {**reference, "attempt": str(int(reference["attempt"]) + 1)}, ["attempt"]),
+              ("attempt-missing", {key: value for key, value in reference.items() if key != "attempt"}, ["attempt"]),
+          ]
+          for label, identity, expected in cases:
+              buffer = io.BytesIO()
+              with zipfile.ZipFile(buffer, "w") as archive:
+                  archive.writestr("identity.json", json.dumps(identity))
+                  archive.writestr("test-summary.json", '{"passedTests":1,"failedTests":0}')
+              with zipfile.ZipFile(io.BytesIO(buffer.getvalue())) as archive:
+                  assert archive.testzip() is None
+                  assert json.loads(archive.read("test-summary.json"))["passedTests"] == 1
+                  actual = json.loads(archive.read("identity.json"))
+                  mismatches = [key for key, value in reference.items() if actual.get(key) != value]
+              print(json.dumps({"case": label, "zip_readable": True, "test_summary_present": True,
+                                "identity_matches": not mismatches, "mismatched_fields": mismatches}))
+              assert mismatches == expected, label
+          PY
+      - name: Save identity comparison evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-artifact-result-identity
+          path: evidence/
+          retention-days: 3
+
