@@ -1,0 +1,70 @@
+
+name: QA Dots Build Doctor on real Xcode compiler failure
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: github.head_ref == 'dots-qa-build-doctor-real-log' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Diagnose a real Swift error on a Korean filesystem path
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          doctor="$PWD/public-skills/skills/ios-build-doctor/scripts/diagnose_log.py"
+          tmp="$(mktemp -d)"
+          work="$tmp/한글 프로젝트 QA"
+          mkdir -p "$evidence" "$work/앱 소스"
+          cat > "$work/project.yml" <<'YAML'
+          name: QADoctor
+          targets:
+            QADoctor:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources:
+                - path: "앱 소스"
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.doctorfixture
+                  GENERATE_INFOPLIST_FILE: YES
+          YAML
+          cat > "$work/앱 소스/QA Type Error.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QADoctorApp: App {
+              let label: Int = "fixture type mismatch"
+              var body: some Scene { WindowGroup { Text("QA Doctor") } }
+          }
+          SWIFT
+          (cd "$work"; xcodegen generate) > "$evidence/generate.log" 2>&1
+          status=0
+          xcodebuild -project "$work/QADoctor.xcodeproj" -target QADoctor -configuration Release \
+            -sdk iphoneos "OBJROOT=$tmp/Obj" "SYMROOT=$tmp/Sym" CODE_SIGNING_ALLOWED=NO build \
+            > "$evidence/xcodebuild.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status"
+          test "$status" -ne 0
+          grep -E 'QA Type Error\.swift:3:[0-9]+: error:' "$evidence/xcodebuild.log" | sed -n '1,4p'
+          diagnostic_exit=0
+          python3 "$doctor" "$evidence/xcodebuild.log" --project "$work" --json \
+            > "$evidence/doctor.json" 2> "$evidence/doctor.stderr" || diagnostic_exit=$?
+          printf 'doctor_exit=%s\n' "$diagnostic_exit"
+          python3 -m json.tool "$evidence/doctor.json"
+      - name: Save exact compiler line and public doctor output
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-build-doctor-real-error
+          path: evidence/
+          retention-days: 3
+
