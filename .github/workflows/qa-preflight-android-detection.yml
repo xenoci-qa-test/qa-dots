@@ -1,0 +1,79 @@
+
+name: QA Dots Box preflight Android and mixed project detection
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  android-paths:
+    if: github.head_ref == 'dots-qa-preflight-android-detection' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare Android root and Android subdirectory in a mixed repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty" "$tmp/mixed/android/app/src/main" "$tmp/mixed/ios"
+          cat > "$tmp/mixed/android/settings.gradle.kts" <<'GRADLE'
+          rootProject.name = "QAPreflight"
+          include(":app")
+          GRADLE
+          cat > "$tmp/mixed/android/app/build.gradle.kts" <<'GRADLE'
+          plugins { id("com.android.application") }
+          android {
+              namespace = "dev.xenobox.qa.androidpreflight"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "dev.xenobox.qa.androidpreflight"
+                  minSdk = 23
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+          }
+          GRADLE
+          cat > "$tmp/mixed/android/app/src/main/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="QA Android"/>
+          </manifest>
+          XML
+          cat > "$tmp/mixed/ios/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "QI", platforms: [.iOS(.v17)])
+          SWIFT
+          ditto "$tmp/mixed/android" "$tmp/android-only"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          for tag, rel in [("android-only", "android-only"), ("mixed-root", "mixed"),
+                           ("mixed-android", "mixed/android"), ("mixed-ios", "mixed/ios")]:
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "preflight", "--path",
+                                 str(tmp / rel), "--json"], cwd=tmp / "empty", text=True,
+                                 env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                                      "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"},
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+              (evidence / f"{tag}.stdout").write_text(p.stdout)
+              (evidence / f"{tag}.stderr").write_text(p.stderr)
+              try:
+                  result = json.loads(p.stdout)
+              except ValueError:
+                  result = {}
+              print(json.dumps({"case": tag, "exit": p.returncode, "platform": result.get("platform"),
+                                "rules": [i.get("rule") for i in result.get("findings", [])],
+                                "error": result.get("error")}))
+          PY
+      - name: Save source-only platform detection reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-android-detection
+          path: evidence/
+          retention-days: 3
+
