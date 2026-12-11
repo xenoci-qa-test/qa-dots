@@ -1,0 +1,97 @@
+
+name: QA Dots xcresult zero matching XCTest cases
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-zero-tests:
+    if: github.head_ref == 'dots-qa-xcresult-zero-tests' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare a matching XCTest filter with a typo
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testPassingControl() {
+                  XCTAssertEqual(2 + 2, 4)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build.log" 2>&1
+          for case in matching typo; do
+            method=testPassingControl
+            if [[ "$case" == typo ]]; then method=testPassingControlTypo; fi
+            status=0
+            xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+              -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+              -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/$case.xcresult" \
+              "-only-testing:QAAttachmentTests/AttachmentTests/$method" CODE_SIGNING_ALLOWED=NO \
+              test-without-building > "$evidence/$case-xcode.log" 2>&1 || status=$?
+            printf '%s\n' "$status" > "$evidence/$case-xcode-exit.txt"
+            summary_status=0
+            xcrun xcresulttool get test-results summary --path "$tmp/$case.xcresult" \
+              > "$evidence/$case-summary.json" 2> "$evidence/$case-summary.stderr" || summary_status=$?
+            printf '%s\n' "$summary_status" > "$evidence/$case-summary-exit.txt"
+          done
+          python3 - "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for case in ("matching", "typo"):
+              try:
+                  data = json.loads((root / f"{case}-summary.json").read_text())
+              except ValueError:
+                  data = {}
+              status = int((root / f"{case}-xcode-exit.txt").read_text())
+              if case == "matching":
+                  assert status == 0 and data.get("passedTests") == 1, data
+              log = (root / f"{case}-xcode.log").read_text(errors="replace")
+              print(json.dumps({"case": case, "xcode_exit": status, "summary_exit": int((root / f"{case}-summary-exit.txt").read_text()),
+                                "counts": {k: data[k] for k in ("passedTests", "failedTests", "skippedTests", "totalTestCount") if k in data},
+                                "no_tests_in_log": any(word in log.lower() for word in ("no tests", "executed 0 tests")),
+                                "summary_stderr": (root / f"{case}-summary.stderr").read_text().splitlines()[:2]}))
+          PY
+      - name: Save XCTest zero-match evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-zero-match-evidence
+          path: evidence/
+          retention-days: 3
+
