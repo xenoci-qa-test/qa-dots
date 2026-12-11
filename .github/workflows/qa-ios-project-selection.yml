@@ -1,0 +1,54 @@
+
+name: QA Dots two iOS projects in one root
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.head_ref == 'dots-qa-ios-project-selection' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 89ad2761969a45ea5f4d71a0f94359742ff47765
+          persist-credentials: false
+          path: qa-fixture
+      - name: Compare platform flag with explicit Xcode project
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p selection-evidence "$s"/{home,tmp,config,npm,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          cp -R qa-fixture/qa-ios-release/. "$s/project/"
+          python3 - "$s/project" <<'PY'
+          import pathlib, shutil, sys
+          root = pathlib.Path(sys.argv[1])
+          original, = root.glob("*.xcodeproj")
+          shutil.copytree(original, root/"SecondApp.xcodeproj")
+          PY
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          clean = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          cli = s / "npm/node_modules/@xenoci/box/bin/box.js"
+          e = pathlib.Path("selection-evidence")
+          for label, args in [("implicit", []), ("platform-ios", ["--platform", "ios"]), ("explicit-second", ["--platform", "ios", "--workspace", "SecondApp.xcodeproj"])]:
+              p = subprocess.run(["node", str(cli), "build", "--dry-run", *args], env=clean, cwd=s/"project", capture_output=True, text=True, timeout=20)
+              record = (p.stdout + "\n" + p.stderr).replace(str(s), "<qa-tmp>")
+              (e/(label+".txt")).write_text(record)
+              rows = [l.strip() for l in record.splitlines() if l.strip().startswith(("project ", "scheme ", "warning ", "box:"))]
+              print(json.dumps({"case": label, "exit": p.returncode, "resolution": rows[:12]}))
+          PY
+      - name: Publish selection evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-ios-project-selection
+          path: selection-evidence/
+          retention-days: 3
+
