@@ -1,0 +1,59 @@
+
+name: QA Dots Box preflight Expo managed config
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  expo-preflight:
+    if: github.head_ref == 'dots-qa-preflight-expo-config' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare Expo apps with and without declarative iOS settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/expo-preflight-comparison.jsonl"
+          import json, os, pathlib, subprocess, sys
+          tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          for label in ("base", "configured"):
+              work = tmp / label
+              work.mkdir()
+              app = {"name": "QA Expo", "slug": "qa-expo", "version": "1.2.0",
+                     "ios": {"bundleIdentifier": "dev.xenobox.qa.expoconfig", "buildNumber": "42"}}
+              if label == "configured":
+                  app["ios"]["privacyManifests"] = {"NSPrivacyTracking": False,
+                      "NSPrivacyCollectedDataTypes": [], "NSPrivacyAccessedAPITypes": []}
+                  app["plugins"] = [["expo-splash-screen", {"backgroundColor": "#234567"}]]
+              (work / "app.json").write_text(json.dumps({"expo": app}))
+              (evidence / f"{label}-app.json").write_text(json.dumps({"expo": app}, indent=2))
+              (work / "package.json").write_text(json.dumps({"name": "qa-expo", "version": "1.0.0",
+                  "main": "expo/AppEntry", "dependencies": {"expo": "*", "expo-splash-screen": "*",
+                                                           "react": "*", "react-native": "*"}}))
+              (work / "App.js").write_text("import React from 'react';\nexport default function App() { return null; }\n")
+              assert not (work / "ios").exists()
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "preflight", "--path", str(work), "--json"],
+                  cwd=tmp / "empty", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                  env={"PATH": os.environ["PATH"], "HOME": str(tmp / "home"),
+                       "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
+              (evidence / f"{label}.stdout").write_text(p.stdout)
+              (evidence / f"{label}.stderr").write_text(p.stderr)
+              result = json.loads(p.stdout)
+              print(json.dumps({"case": label, "exit": p.returncode, "platform": result.get("platform"),
+                   "warnings": result.get("warnings"), "findings": result.get("findings"), "error": result.get("error")}))
+          PY
+      - name: Save Expo fixture settings and preflight reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-expo-config
+          path: evidence/
+          retention-days: 3
+
