@@ -1,0 +1,57 @@
+
+name: QA Dots CLI config precedence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-config-priority:
+    if: github.head_ref == 'dots-qa-cli-config-priority' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare file defaults and explicit command options
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/qa-cli-config-priority"
+          mkdir -p "$s"/{home,tmp,config,npm,out,project}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box@0.2.14
+          cp -R qa-ios-release/. "$s/project/"
+          printf '%s\n' 'xcode = "26.6"' 'runtime = "26.5"' > "$s/project/.box.toml"
+          boxqa() {
+            env -i PATH="$PATH" HOME="$s/home" TMPDIR="$s/tmp" BOX_CONFIG_DIR="$s/config" LC_ALL=C node "$s/npm/node_modules/@xenoci/box/bin/box.js" "$@"
+          }
+          preview() {
+            label="$1"; shift
+            code=0
+            boxqa build --path "$s/project" --dry-run --json "$@" >"$s/out/$label.jsonl" 2>"$s/out/$label.stderr" || code=$?
+            printf '[QA] %s exit=%s\n' "$label" "$code"
+            python3 - "$s/out/$label.jsonl" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          for line in p.read_text().splitlines():
+              try:
+                  j=json.loads(line)
+              except ValueError:
+                  continue
+              if "plan" in j:
+                  plan=j["plan"]
+                  print(json.dumps({k:plan.get(k) for k in ("xcode","runtime","configuration","warnings")}))
+          PY
+          }
+          preview config-defaults
+          preview cli-override --xcode 27.2 --runtime 27.2 --configuration Release
+      - name: Publish dry-run results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-config-priority-transcripts
+          path: ${{ runner.temp }}/qa-cli-config-priority/out/
+          if-no-files-found: warn
+          retention-days: 3
+
