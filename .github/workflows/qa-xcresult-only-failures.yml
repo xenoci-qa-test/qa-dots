@@ -1,0 +1,107 @@
+
+name: QA Dots xcresult export failing attachments only
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-only-failures:
+    if: github.head_ref == 'dots-qa-xcresult-only-failures' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare full export and failure-only export
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence/attachments" "$evidence/only-failures"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              private func record(_ name: String, _ lifetime: XCTAttachment.Lifetime) {
+                  let attachment = XCTAttachment(data: Data(("qa-marker-" + name).utf8),
+                                                 uniformTypeIdentifier: "public.plain-text")
+                  attachment.name = name
+                  attachment.lifetime = lifetime
+                  add(attachment)
+              }
+              func testPassingLifetime() {
+                  record("pass-transient", .deleteOnSuccess)
+                  record("pass-permanent", .keepAlways)
+                  XCTAssertTrue(true)
+              }
+              func testFailingLifetime() {
+                  record("fail-transient", .deleteOnSuccess)
+                  record("fail-permanent", .keepAlways)
+                  XCTFail("intentional-failure-for-evidence")
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          status=0
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$evidence/xcode-test.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status" | tee "$evidence/outcome.txt"
+          test "$status" -ne 0
+          test -d "$tmp/Result.xcresult"
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" \
+            --output-path "$evidence/attachments" | tee "$evidence/export.log"
+          xcrun xcresulttool export attachments --help > "$evidence/export-help.txt"
+          only_status=0
+          xcrun xcresulttool export attachments --path "$tmp/Result.xcresult" --only-failures \
+            --output-path "$evidence/only-failures" > "$evidence/export-only.log" 2>&1 || only_status=$?
+          printf '%s\n' "$only_status" > "$evidence/export-only-exit.txt"
+          python3 - "$evidence" <<'PY' | tee "$evidence/validation.txt"
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          result = json.loads((evidence / "test-summary.json").read_bytes())
+          assert result["failedTests"] == 1 and result["passedTests"] == 1, result
+          assert "intentional-failure-for-evidence" in json.dumps(result)
+          names = ["pass-transient", "pass-permanent", "fail-transient", "fail-permanent"]
+          def present(folder):
+              payloads = {p.read_bytes() for p in (evidence / folder).rglob("*") if p.is_file()}
+              return {name: ("qa-marker-" + name).encode() in payloads for name in names}
+          print(json.dumps({"passed_tests": result["passedTests"], "failed_tests": result["failedTests"],
+                            "help_lists_only_failures": "--only-failures" in (evidence / "export-help.txt").read_text(),
+                            "only_failures_exit": int((evidence / "export-only-exit.txt").read_text()),
+                            "full_export": present("attachments"), "only_failures_export": present("only-failures")}))
+          PY
+      - name: Save XCTest summary, attachment, and logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-only-failures-evidence
+          path: evidence/
+          retention-days: 3
+
