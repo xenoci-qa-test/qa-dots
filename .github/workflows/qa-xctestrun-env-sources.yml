@@ -1,0 +1,135 @@
+
+name: QA Dots test environment propagation routes
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  runtime-environment-routes:
+    if: github.head_ref == 'dots-qa-xctestrun-env-sources' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare scheme launch, xctestrun launch and explicit manifest settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testRuntimeSetting() {
+                  let value = ProcessInfo.processInfo.environment["QA_RUNTIME_MODE"] ?? "unset"
+                  XCTAssertTrue(["unset", "한글 모드 A", "mode B"].contains(value))
+                  let attached = XCTAttachment(data: Data(("QA fixture: " + value).utf8),
+                                               uniformTypeIdentifier: "public.plain-text")
+                  attached.name = "qa-runtime-mode"
+                  attached.lifetime = .keepAlways
+                  add(attached)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build.log" 2>&1
+          manifest="$(find "$tmp/Derived/Build/Products" -name '*.xctestrun' -print | sed -n '1p')"
+          test -f "$manifest"
+          shasum -a 256 "$manifest" | awk '{print $1}' > "$evidence/before.sha"
+          configured="$(dirname "$manifest")/qa-configured.xctestrun"
+          python3 - "$manifest" "$configured" <<'PY'
+          import plistlib
+          import sys
+          with open(sys.argv[1], "rb") as f:
+              data = plistlib.load(f)
+          def targets(node):
+              if isinstance(node, dict):
+                  if "TestBundlePath" in node:
+                      yield node
+                  for child in list(node.values()):
+                      yield from targets(child)
+              elif isinstance(node, list):
+                  for child in node:
+                      yield from targets(child)
+          test_targets = list(targets(data))
+          assert test_targets
+          for target in test_targets:
+              target.setdefault("EnvironmentVariables", {})["QA_RUNTIME_MODE"] = "한글 모드 A"
+          with open(sys.argv[2], "wb") as f:
+              plistlib.dump(data, f)
+          PY
+          for case in baseline scheme-env manifest-env manifest-env-ascii manifest-configured; do
+            (
+              unset QA_RUNTIME_MODE TEST_RUNNER_QA_RUNTIME_MODE
+              use_manifest="$manifest"
+              launch=(-xctestrun "$use_manifest")
+              case "$case" in
+                scheme-env)
+                  launch=(-project QAAttachment.xcodeproj -scheme QAAttachment -derivedDataPath "$tmp/Derived")
+                  export TEST_RUNNER_QA_RUNTIME_MODE="한글 모드 A" ;;
+                manifest-env) export TEST_RUNNER_QA_RUNTIME_MODE="한글 모드 A" ;;
+                manifest-env-ascii) export TEST_RUNNER_QA_RUNTIME_MODE="mode B" ;;
+                manifest-configured) launch=(-xctestrun "$configured") ;;
+              esac
+              xcodebuild -quiet "${launch[@]}" -destination 'platform=macOS,arch=arm64' \
+                -parallel-testing-enabled NO -resultBundlePath "$tmp/$case.xcresult" \
+                CODE_SIGNING_ALLOWED=NO test-without-building
+            ) > "$evidence/$case-xcode.log" 2>&1
+            xcrun xcresulttool get test-results summary --path "$tmp/$case.xcresult" > "$evidence/$case-summary.json"
+            mkdir -p "$evidence/$case-attachments"
+            xcrun xcresulttool export attachments --path "$tmp/$case.xcresult" \
+              --output-path "$evidence/$case-attachments" > "$evidence/$case-export.log"
+          done
+          shasum -a 256 "$manifest" | awk '{print $1}' > "$evidence/after.sha"
+          cmp "$evidence/before.sha" "$evidence/after.sha"
+          python3 - "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          requested = {"baseline": "unset", "scheme-env": "한글 모드 A", "manifest-env": "한글 모드 A",
+                       "manifest-env-ascii": "mode B", "manifest-configured": "한글 모드 A"}
+          for case, value in requested.items():
+              summary = json.loads((root / f"{case}-summary.json").read_text())
+              assert summary["passedTests"] == 1 and summary["failedTests"] == 0, summary
+              observed = sorted({v for v in ("unset", "한글 모드 A", "mode B")
+                                 if any(p.is_file() and p.read_bytes() == ("QA fixture: " + v).encode()
+                                        for p in (root / f"{case}-attachments").rglob("*"))})
+              print(json.dumps({"case": case, "expected": value, "observed": observed,
+                                "passed_tests": summary["passedTests"], "original_xctestrun_unchanged": True}, ensure_ascii=False))
+          PY
+      - name: Upload synthetic environment route evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xctestrun-environment-routes-evidence
+          path: evidence/
+          retention-days: 3
+
