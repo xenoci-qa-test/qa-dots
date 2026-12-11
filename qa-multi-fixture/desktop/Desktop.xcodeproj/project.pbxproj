@@ -1,0 +1,23 @@
+
+// !$*UTF8*$!
+{
+  archiveVersion = 1;
+  classes = {};
+  objectVersion = 56;
+  objects = {
+    A10000000000000000000001 = {isa = PBXBuildFile; fileRef = A10000000000000000000002; };
+    A10000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QADotsReleaseApp.swift; sourceTree = "<group>"; };
+    A10000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = QADotsRelease.app; sourceTree = BUILT_PRODUCTS_DIR; };
+    A10000000000000000000004 = {isa = PBXGroup; children = (A10000000000000000000002, A10000000000000000000005); sourceTree = "<group>"; };
+    A10000000000000000000005 = {isa = PBXGroup; children = (A10000000000000000000003); name = Products; sourceTree = "<group>"; };
+    A10000000000000000000006 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+    A10000000000000000000007 = {isa = PBXNativeTarget; buildConfigurationList = A1000000000000000000000B; buildPhases = (A10000000000000000000006); buildRules = (); dependencies = (); name = QADotsRelease; productName = QADotsRelease; productReference = A10000000000000000000003; productType = "com.apple.product-type.application"; };
+    A10000000000000000000008 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2700; }; buildConfigurationList = A1000000000000000000000C; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = A10000000000000000000004; productRefGroup = A10000000000000000000005; projectDirPath = ""; projectRoot = ""; targets = (A10000000000000000000007); };
+    A10000000000000000000009 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGNING_ALLOWED = NO; GENERATE_INFOPLIST_FILE = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; PRODUCT_BUNDLE_IDENTIFIER = dev.xenobox.qa.dots.macpreview; PRODUCT_NAME = QADotsRelease; SDKROOT = macosx; SWIFT_OPTIMIZATION_LEVEL = "-O"; SWIFT_VERSION = 5.0;  }; name = Release; };
+    A1000000000000000000000A = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = macosx; }; name = Release; };
+    A1000000000000000000000B = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000009); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+    A1000000000000000000000C = {isa = XCConfigurationList; buildConfigurations = (A1000000000000000000000A); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+  };
+  rootObject = A10000000000000000000008;
+}
+
