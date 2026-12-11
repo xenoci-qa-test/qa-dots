@@ -1,0 +1,45 @@
+
+name: QA Dots released CLI help without login
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  cli-help:
+    if: github.head_ref == 'dots-qa-cli-help' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 12
+    steps:
+      - name: Inspect public package help from an empty configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          sandbox="$RUNNER_TEMP/qa-cli-help"
+          mkdir -p "$sandbox"/{home,tmp,config,npm,out}
+          touch "$sandbox/user.npmrc" "$sandbox/global.npmrc"
+          unset NODE_AUTH_TOKEN NPM_TOKEN BOX_TOKEN BOX_API_KEY
+          npm install --ignore-scripts --no-audit --no-fund --registry https://registry.npmjs.org/ --userconfig "$sandbox/user.npmrc" --globalconfig "$sandbox/global.npmrc" --prefix "$sandbox/npm" @xenoci/box@0.2.13
+          launcher="$sandbox/npm/node_modules/@xenoci/box/bin/box.js"
+          check() {
+            label="$1"; shift
+            rc=0
+            env -i PATH="$PATH" HOME="$sandbox/home" TMPDIR="$sandbox/tmp" BOX_CONFIG_DIR="$sandbox/config" LC_ALL=C node "$launcher" "$@" >"$sandbox/out/$label.txt" 2>&1 || rc=$?
+            printf '\n[QA] %s exit=%s\n' "$label" "$rc"
+            cat "$sandbox/out/$label.txt"
+          }
+          check version --version
+          check root-help --help
+          check build-help build --help
+          check test-help test --help
+          check screenshot-help screenshot --help
+          check ai-help ai --help
+      - name: Publish help transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-cli-help-transcripts
+          path: ${{ runner.temp }}/qa-cli-help/out/
+          if-no-files-found: warn
+          retention-days: 3
+
