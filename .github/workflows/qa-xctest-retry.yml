@@ -1,0 +1,81 @@
+
+name: QA Dots XCTest retry evidence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  test-retry:
+    if: github.head_ref == 'dots-qa-xctest-retry' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Record the first failure and second pass in one Xcode run
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QARetry
+          targets:
+            QARetryTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QARetry:
+              build:
+                targets:
+                  QARetryTests: [test]
+              test:
+                targets:
+                  - QARetryTests
+          YAML
+          cat > "$tmp/Tests/RetryTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class RetryTests: XCTestCase {
+              func testPassesOnlyOnRetry() throws {
+                  let directory = try XCTUnwrap(ProcessInfo.processInfo.environment["QA_RETRY_DIR"])
+                  let record = URL(fileURLWithPath: directory).appendingPathComponent("attempts.txt")
+                  if FileManager.default.fileExists(atPath: record.path) {
+                      XCTAssertEqual(try String(contentsOf: record, encoding: .utf8), "initial failure\n")
+                      try Data("initial failure\nretry pass\n".utf8).write(to: record)
+                  } else {
+                      try Data("initial failure\n".utf8).write(to: record)
+                      XCTFail("synthetic initial failure before retry")
+                  }
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          status=0
+          TEST_RUNNER_QA_RETRY_DIR="$tmp" xcodebuild -project QARetry.xcodeproj -scheme QARetry \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -retry-tests-on-failure -test-iterations 2 \
+            -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$evidence/xcode-test.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status" | tee "$evidence/outcome.txt"
+          cp "$tmp/attempts.txt" "$evidence/attempts.txt"
+          cat "$evidence/attempts.txt"
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool get test-results tests --path "$tmp/Result.xcresult" > "$evidence/tests.json"
+          printf 'initial failure\nretry pass\n' | cmp - "$evidence/attempts.txt"
+          grep -E 'synthetic initial failure before retry|testPassesOnlyOnRetry.*passed|TEST SUCCEEDED' "$evidence/xcode-test.log" | tail -12
+      - name: Save both attempts and result metadata
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-xctest-retry-evidence
+          path: evidence/
+          retention-days: 3
+
