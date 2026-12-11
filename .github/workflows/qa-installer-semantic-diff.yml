@@ -1,0 +1,48 @@
+
+name: QA Dots installer behavior diff
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-installer-semantic-diff' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/box-cli
+          ref: 5be579abf3ff5c74a5877976d3a89b12ef0cd030
+          persist-credentials: false
+          path: public-source
+      - name: Read public installer text without executing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p installer-evidence
+          for name in install.sh install.ps1; do
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 250000 -A 'XenoBox-QA-Dots/1' "https://xenobox.dev/$name" -o "installer-evidence/live-$name"
+          done
+          python3 - <<'PY'
+          import difflib, json, pathlib, re
+          out = pathlib.Path("installer-evidence")
+          for name in ("install.sh", "install.ps1"):
+              src = (pathlib.Path("public-source") / name).read_text(encoding="utf-8-sig").splitlines()
+              live = (out / ("live-" + name)).read_text(encoding="utf-8-sig").splitlines()
+              diff = list(difflib.unified_diff(src, live, fromfile="source/" + name, tofile="live/" + name, lineterm=""))
+              (out / (name + ".diff")).write_text("\n".join(diff) + "\n")
+              changed = [line[1:].strip() for line in diff if line[:1] in ("+", "-") and not line.startswith(("+++ ", "--- "))]
+              executable = [line for line in changed if line and not line.startswith("#")]
+              patterns = {"package_or_install": r"\bnpm\b|\binstall\b", "asset_or_release": r"\basset\b|\brelease\b|github\.com", "version": r"\bversion\b|\blatest\b", "path_or_arch": r"\bpath\b|\barch\b|arm64|x64", "service_host": r"xenobox\.dev|xenoci\.com"}
+              print(json.dumps({"script": name, "changed_lines": len(changed), "non_comment_changed_lines": len(executable), "changed_topics": {key: sum(bool(re.search(pat, line, re.I)) for line in executable) for key, pat in patterns.items()}}))
+              (out / ("live-" + name)).unlink()
+          PY
+      - name: Publish text diffs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-installer-text-diffs
+          path: installer-evidence/*.diff
+          retention-days: 3
+
