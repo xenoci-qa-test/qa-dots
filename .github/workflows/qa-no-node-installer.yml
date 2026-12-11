@@ -1,0 +1,58 @@
+
+name: QA Dots reviewed public installer without Node
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.head_ref == 'dots-qa-no-node-installer' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Test the previously reviewed installer in a temporary home
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p installer-evidence "$s"/{home,tmp,config}
+          curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 15 --max-filesize 250000 -A 'XenoBox-QA-Dots/1' https://xenobox.dev/install.sh -o "$s/installer.sh"
+          python3 - "$s" <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          script = s/"installer.sh"
+          expected = "c1fb516765f9e13c4d83e991c6d17421be817302b364ef4705f7939aebd896d3"
+          base = "/usr/bin:/bin:/usr/sbin:/sbin"
+          dest = s/"home/.local/bin"
+          report = {"matches_reviewed_installer": hashlib.sha256(script.read_bytes()).hexdigest() == expected, "node_available": shutil.which("node", path=base) is not None}
+          if report["matches_reviewed_installer"] and not report["node_available"]:
+              clean = {"PATH": base, "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "XDG_CONFIG_HOME": str(s/"config"), "BOX_INSTALL_DIR": str(dest), "BOX_VERSION": "0.2.13", "BOX_NO_MODIFY_PATH": "1", "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+              for key in ("HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"):
+                  if key in os.environ: clean[key] = os.environ[key]
+              try:
+                  p = subprocess.run(["/bin/sh", str(script)], env=clean, cwd=s, capture_output=True, text=True, timeout=45)
+                  report["installer_exit"] = p.returncode
+                  report["failure_category"] = next((x for x in ("checksum mismatch","could not reach","download failed","unexpected answer","not installed") if x in p.stderr.lower()), None)
+                  report["path_instruction"] = "add it to PATH" in p.stdout
+              except subprocess.TimeoutExpired:
+                  report["installer_exit"] = 124
+              report["profile_files_changed"] = sorted(f.name for f in (s/"home").iterdir() if f.name in (".zshrc",".bashrc",".profile",".bash_profile"))
+              binary = dest/"box"
+              report["binary_present"] = binary.is_file() and not binary.is_symlink()
+              if report["binary_present"] and report["installer_exit"] == 0:
+                  clean["PATH"] = str(dest) + ":" + base
+                  p = subprocess.run([str(binary), "--version"], env=clean, cwd=s, capture_output=True, text=True, timeout=10)
+                  report["version_exit"] = p.returncode
+                  report["version"] = p.stdout.strip()[:100]
+          pathlib.Path("installer-evidence/result.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Publish only sanitized installation results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-no-node-installer
+          path: installer-evidence/
+          retention-days: 3
+
