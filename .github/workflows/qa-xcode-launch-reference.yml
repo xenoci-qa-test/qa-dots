@@ -1,0 +1,80 @@
+
+name: QA Dots Xcode launch screen bundle verification
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  launch-screen:
+    if: github.head_ref == 'dots-qa-xcode-launch-reference' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build three launch configurations and inspect the resulting bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          for variant in none generated missing-storyboard; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources"
+            cat > "$work/project.yml" <<'YAML'
+          name: QALaunchRef
+          targets:
+            QALaunchRef:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.launchref
+          YAML
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAApp: App {
+              var body: some Scene { WindowGroup { Text("QA") } }
+          }
+          SWIFT
+            if [[ "$variant" == generated ]]; then
+              printf '        INFOPLIST_KEY_UILaunchScreen_Generation: YES\n' >> "$work/project.yml"
+            elif [[ "$variant" == missing-storyboard ]]; then
+              printf '        INFOPLIST_KEY_UILaunchStoryboardName: AbsentLaunchFixture\n' >> "$work/project.yml"
+              test ! -e "$work/Sources/AbsentLaunchFixture.storyboard"
+            fi
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            grep -E 'UILaunch' "$work/QALaunchRef.xcodeproj/project.pbxproj" > "$evidence/$variant-build-settings.txt" || true
+            status=0
+            xcodebuild -project "$work/QALaunchRef.xcodeproj" -target QALaunchRef -configuration Release \
+              -sdk iphoneos "OBJROOT=$tmp/$variant-obj" "SYMROOT=$tmp/$variant-sym" \
+              "CONFIGURATION_BUILD_DIR=$tmp/$variant-products" CODE_SIGNING_ALLOWED=NO build \
+              > "$evidence/$variant-build.log" 2>&1 || status=$?
+            python3 - "$variant" "$status" "$tmp/$variant-products/QALaunchRef.app" "$evidence/$variant-build.log" <<'PY' | tee -a "$evidence/launch-build-comparison.jsonl"
+          import json, pathlib, plistlib, re, sys
+          app, log = map(pathlib.Path, sys.argv[3:])
+          plist = app / "Info.plist"
+          info = plistlib.loads(plist.read_bytes()) if plist.is_file() else {}
+          storyboard = info.get("UILaunchStoryboardName")
+          matching = [str(p.relative_to(app)) for p in app.rglob(f"{storyboard}.storyboardc")] if storyboard else []
+          diagnostics = [line.strip() for line in log.read_text(errors="replace").splitlines()
+                         if re.search(r"warning:|error:", line, re.I) and re.search(r"launch|storyboard", line, re.I)]
+          print(json.dumps({"case": sys.argv[1], "xcodebuild_exit": int(sys.argv[2]),
+              "app_executable": (app / "QALaunchRef").is_file(),
+              "generated_launch_key": "UILaunchScreen" in info, "storyboard_reference": storyboard,
+              "matching_storyboard_bundles": matching, "launch_diagnostics": diagnostics[:12]}))
+          PY
+          done
+      - name: Save launch screen diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcode-launch-reference
+          path: evidence/
+          retention-days: 3
+
+
+
