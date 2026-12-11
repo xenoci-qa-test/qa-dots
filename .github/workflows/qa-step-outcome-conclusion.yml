@@ -1,0 +1,53 @@
+
+name: QA Dots step outcome versus conclusion across jobs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-step-outcome-conclusion' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    outputs:
+      soft_outcome: ${{ steps.soft.outcome }}
+      soft_conclusion: ${{ steps.soft.conclusion }}
+      skipped_outcome: ${{ steps.omitted.outcome }}
+      skipped_conclusion: ${{ steps.omitted.conclusion }}
+      control_outcome: ${{ steps.control.outcome }}
+    steps:
+      - id: soft
+        name: Intentionally fail while allowing subsequent steps
+        continue-on-error: true
+        run: exit 23
+      - id: omitted
+        name: Intentionally skip this step
+        if: ${{ false }}
+        run: exit 99
+      - id: control
+        name: Continue successfully
+        run: printf '%s\n' 'QA control passed'
+  compare:
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify actual outcomes survive the job boundary
+        shell: bash
+        env:
+          PRODUCER_RESULT: ${{ needs.produce.result }}
+          SOFT_OUTCOME: ${{ needs.produce.outputs.soft_outcome }}
+          SOFT_CONCLUSION: ${{ needs.produce.outputs.soft_conclusion }}
+          SKIPPED_OUTCOME: ${{ needs.produce.outputs.skipped_outcome }}
+          SKIPPED_CONCLUSION: ${{ needs.produce.outputs.skipped_conclusion }}
+          CONTROL_OUTCOME: ${{ needs.produce.outputs.control_outcome }}
+        run: |
+          set -euo pipefail
+          printf 'producer=%s soft_outcome=%s soft_conclusion=%s skipped_outcome=%s skipped_conclusion=%s control=%s\n' \
+            "$PRODUCER_RESULT" "$SOFT_OUTCOME" "$SOFT_CONCLUSION" "$SKIPPED_OUTCOME" "$SKIPPED_CONCLUSION" "$CONTROL_OUTCOME"
+          test "$PRODUCER_RESULT" = success
+          test "$SOFT_OUTCOME" = failure && test "$SOFT_CONCLUSION" = success
+          test "$SKIPPED_OUTCOME" = skipped && test "$SKIPPED_CONCLUSION" = skipped
+          test "$CONTROL_OUTCOME" = success
+
