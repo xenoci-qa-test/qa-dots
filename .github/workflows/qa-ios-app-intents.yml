@@ -1,0 +1,70 @@
+
+name: QA Dots iOS App Shortcuts metadata build
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  app-intents:
+    if: github.head_ref == 'dots-qa-ios-app-intents' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify Xcode emits Shortcuts metadata into the application
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Sources"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAIntents
+          targets:
+            QAIntents:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.intentsfixture
+                  GENERATE_INFOPLIST_FILE: YES
+          YAML
+          cat > "$tmp/Sources/Fixture.swift" <<'SWIFT'
+          import AppIntents
+          import SwiftUI
+          @main struct QAIntentsApp: App {
+              var body: some Scene { WindowGroup { Text("QA Shortcuts") } }
+          }
+          struct QASampleIntent: AppIntent {
+              static var title: LocalizedStringResource = "QA Sample"
+              func perform() async throws -> some IntentResult { .result() }
+          }
+          struct QAShortcuts: AppShortcutsProvider {
+              static var appShortcuts: [AppShortcut] {
+                  AppShortcut(intent: QASampleIntent(),
+                      phrases: ["Run QA in \(.applicationName)"],
+                      shortTitle: "QA Sample", systemImageName: "checkmark.circle")
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -project QAIntents.xcodeproj -target QAIntents -configuration Release \
+            -sdk iphoneos "OBJROOT=$tmp/Obj" "SYMROOT=$tmp/Sym" \
+            "CONFIGURATION_BUILD_DIR=$tmp/products" CODE_SIGNING_ALLOWED=NO build \
+            > "$evidence/build.log" 2>&1
+          app="$tmp/products/QAIntents.app"
+          test -x "$app/QAIntents"
+          grep -E 'ExtractAppIntentsMetadata|appintentsmetadataprocessor' "$evidence/build.log" | sed -n '1,12p' | tee "$evidence/extraction-step.txt"
+          find "$app" -path '*/Metadata.appintents/*' -type f -size +0c -print | tee "$evidence/metadata-files.txt"
+          test -s "$evidence/metadata-files.txt"
+      - name: Save App Intents extraction evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-app-intents-build
+          path: evidence/
+          retention-days: 3
+
