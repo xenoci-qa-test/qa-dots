@@ -1,0 +1,82 @@
+
+name: QA Dots Xcode test without rebuilding
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  split-xctest:
+    if: github.head_ref == 'dots-qa-xctest-split' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Build once and run the XCTest bundle without the project file
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QASplit
+          targets:
+            QASplitTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QASplit:
+              build:
+                targets:
+                  QASplitTests: [test]
+              test:
+                targets:
+                  - QASplitTests
+          YAML
+          cat > "$tmp/Tests/SplitTests.swift" <<'SWIFT'
+          import XCTest
+          final class SplitTests: XCTestCase {
+              func testRunsFromPrebuiltBundle() {
+                  XCTAssertEqual([1, 2, 3].reduce(0, +), 6)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          xcodebuild -project QASplit.xcodeproj -scheme QASplit \
+            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$tmp/Derived" \
+            CODE_SIGNING_ALLOWED=NO build-for-testing 2>&1 | tee "$evidence/build.log"
+          manifest="$(find "$tmp/Derived/Build/Products" -name '*.xctestrun' -type f | sed -n '1p')"
+          binary="$(find "$tmp/Derived/Build/Products" -path '*/QASplitTests.xctest/Contents/MacOS/QASplitTests' -type f | sed -n '1p')"
+          test -s "$manifest"
+          test -x "$binary"
+          shasum -a 256 "$binary" | tee "$evidence/before.sha256"
+          mv "$tmp/QASplit.xcodeproj" "$tmp/SyntheticProject.hidden"
+          test ! -e "$tmp/QASplit.xcodeproj"
+          xcodebuild -xctestrun "$manifest" -destination 'platform=macOS,arch=arm64' \
+            -parallel-testing-enabled NO -resultBundlePath "$tmp/Test.xcresult" \
+            test-without-building 2>&1 | tee "$evidence/test.log"
+          shasum -a 256 "$binary" | tee "$evidence/after.sha256"
+          cmp "$evidence/before.sha256" "$evidence/after.sha256"
+          xcrun xcresulttool get test-results summary --path "$tmp/Test.xcresult" > "$evidence/test-summary.json"
+          python3 - "$evidence/test-summary.json" <<'PY' | tee "$evidence/validation.txt"
+          import json, sys
+          with open(sys.argv[1]) as f:
+              result = json.load(f)
+          assert result["passedTests"] == 1 and result["failedTests"] == 0, result
+          print("Prebuilt XCTest passed without project; executable hash unchanged.")
+          PY
+      - name: Save test summary and digest proof
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-xctest-without-building
+          path: evidence/
+          retention-days: 3
+
