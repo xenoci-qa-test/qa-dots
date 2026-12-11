@@ -1,0 +1,58 @@
+
+name: QA Dots iPhone launch screen sizing
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  ios-launchscreen:
+    if: github.head_ref == 'dots-qa-ios-launchscreen' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate a launch screen and verify iPhone rendering
+        working-directory: qa-ios-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/qa-launch-devices.json"
+          device="$(python3 -c 'import json,sys; ds=json.load(open(sys.argv[1]))["devices"].get("com.apple.CoreSimulator.SimRuntime.iOS-26-5", []); print(next((d["udid"] for d in ds if d["name"]=="iPhone 17 Pro" and d.get("isAvailable")), ""))' "$RUNNER_TEMP/qa-launch-devices.json")"
+          test -n "$device" || { echo "Comparison unavailable: iPhone 17 Pro with iOS 26.5 not installed"; exit 1; }
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl ui "$device" appearance light
+          derived="$RUNNER_TEMP/qa-launch-derived"
+          xcodebuild -project QADotsRelease.xcodeproj -scheme QADotsRelease -configuration Release -sdk iphonesimulator -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" CODE_SIGNING_ALLOWED=NO INFOPLIST_KEY_UILaunchScreen_Generation=YES build
+          app="$derived/Build/Products/Release-iphonesimulator/QADotsRelease.app"
+          /usr/libexec/PlistBuddy -c 'Print :UILaunchScreen' "$app/Info.plist"
+          xcrun simctl install "$device" "$app"
+          container="$(xcrun simctl get_app_container "$device" dev.xenobox.qa.dots.release data)"
+          ready="$container/Documents/qa-render-ready.txt"
+          rm -f "$ready"
+          xcrun simctl status_bar "$device" override --time "9:41"
+          xcrun simctl launch --terminate-running-process "$device" dev.xenobox.qa.dots.release
+          for attempt in $(seq 1 25); do
+            if [ -s "$ready" ]; then break; fi
+            sleep 1
+          done
+          grep -Fqx 'QA TEXT' "$ready"
+          sleep 2
+          png="$RUNNER_TEMP/qa-launchscreen.png"
+          err="$RUNNER_TEMP/qa-launch-report.txt"
+          if ! xcrun simctl io "$device" screenshot "$png" 2>"$err"; then
+            cat "$err"
+            display="$(sed -nE 's/.*--display=([0-9]+).*\(primary\).*/\1/p' "$err" | sed -n '1p')"
+            test -n "$display"
+            xcrun simctl io "$device" screenshot --display="$display" "$png"
+          fi
+          swift CheckInsets.swift "$png"
+      - name: Publish comparison screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-ios-launchscreen
+          path: ${{ runner.temp }}/qa-launchscreen.png
+          if-no-files-found: warn
+          retention-days: 3
+
