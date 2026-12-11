@@ -1,0 +1,116 @@
+
+name: QA Dots prebuilt XCTest artifact across jobs
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  prepare-products:
+    if: github.head_ref == 'dots-qa-xctestrun-cross-job' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Build one test-only bundle and archive products
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testPassingControl() {
+                  XCTAssertEqual(2 + 2, 4)
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate > "$evidence/generate.log" 2>&1
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing > "$evidence/build.log" 2>&1
+          test -d "$tmp/Derived/Build/Products/Debug/QAAttachmentTests.xctest"
+          tar -czf "$evidence/products.tar.gz" -C "$tmp/Derived/Build" Products
+          xcodebuild -version | sed -n '/^Xcode /p; /^Build version /p' > "$evidence/xcode-version.txt"
+          (cd "$evidence"; shasum -a 256 products.tar.gz > products.sha256)
+      - name: Upload only prebuilt products and checksum
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-prebuilt-xctest-products
+          path: |
+            evidence/products.tar.gz
+            evidence/products.sha256
+            evidence/xcode-version.txt
+          if-no-files-found: error
+          retention-days: 3
+  run-without-source:
+    needs: prepare-products
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Download the prebuilt XCTest products
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: qa-prebuilt-xctest-products
+          path: incoming
+      - name: Check archive and test with no project or source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          incoming="$PWD/incoming"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/받은 테스트"
+          (cd "$incoming"; shasum -a 256 -c products.sha256) | tee "$evidence/archive-checksum.txt"
+          xcodebuild -version | sed -n '/^Xcode /p; /^Build version /p' > "$evidence/xcode-version.txt"
+          cmp "$incoming/xcode-version.txt" "$evidence/xcode-version.txt"
+          tar -xzf "$incoming/products.tar.gz" -C "$tmp/받은 테스트"
+          cd "$tmp/받은 테스트"
+          manifest="$(find Products -name '*.xctestrun' -print | sed -n '1p')"
+          test -f "$manifest"
+          test -z "$(find . -name '*.xcodeproj' -print)"
+          xcodebuild -quiet -xctestrun "$PWD/$manifest" -destination 'platform=macOS,arch=arm64' \
+            -parallel-testing-enabled NO -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test-without-building > "$evidence/xcode.log" 2>&1
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/summary.json"
+          python3 - "$evidence/summary.json" <<'PY' | tee "$evidence/verification.json"
+          import json
+          import sys
+          with open(sys.argv[1]) as f:
+              data = json.load(f)
+          assert data["passedTests"] == 1 and data["failedTests"] == 0, data
+          print(json.dumps({"archive_checksum_verified": True, "same_xcode_version": True,
+                            "xcode_project_present": False, "passed_tests": data["passedTests"], "failed_tests": data["failedTests"]}))
+          PY
+      - name: Upload prebuilt execution evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-prebuilt-xctest-execution
+          path: evidence/
+          retention-days: 3
+
