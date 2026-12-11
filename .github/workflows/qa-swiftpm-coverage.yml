@@ -1,0 +1,72 @@
+
+name: QA Dots SwiftPM coverage artifact
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  swiftpm-coverage:
+    if: github.head_ref == 'dots-qa-swiftpm-coverage' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify covered and uncovered Swift source lines
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          fixture="$(mktemp -d)"
+          mkdir -p "$fixture/Sources/CoverageSample" "$fixture/Tests/CoverageTests"
+          cat > "$fixture/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+              name: "CoverageProbe",
+              targets: [
+                  .target(name: "CoverageSample"),
+                  .testTarget(name: "CoverageTests", dependencies: ["CoverageSample"])
+              ]
+          )
+          SWIFT
+          cat > "$fixture/Sources/CoverageSample/Sample.swift" <<'SWIFT'
+          public func shippingBand(for count: Int) -> String {
+              if count > 2 {
+                  return "large"
+              }
+              return "small"
+          }
+          SWIFT
+          cat > "$fixture/Tests/CoverageTests/SampleTests.swift" <<'SWIFT'
+          import XCTest
+          import CoverageSample
+          final class SampleTests: XCTestCase {
+              func testSmallBand() {
+                  XCTAssertEqual(shippingBand(for: 1), "small")
+              }
+          }
+          SWIFT
+          swift --version | tee evidence/toolchain.txt
+          swift test --package-path "$fixture" --enable-code-coverage 2>&1 | tee evidence/swift-test.log
+          report="$(swift test --package-path "$fixture" --show-codecov-path)"
+          test -s "$report"
+          cp "$report" evidence/coverage.json
+          python3 - <<'PY' | tee evidence/coverage-summary.json
+          import json
+          from pathlib import Path
+          report = json.loads(Path("evidence/coverage.json").read_text())
+          files = [f for unit in report["data"] for f in unit["files"]]
+          matching = [f for f in files if f["filename"].endswith("/Sources/CoverageSample/Sample.swift")]
+          assert len(matching) == 1, f"Expected one sample source, got {len(matching)}"
+          lines = matching[0]["summary"]["lines"]
+          print(json.dumps({"source": "Sources/CoverageSample/Sample.swift", "covered": lines["covered"], "total": lines["count"]}))
+          assert 0 < lines["covered"] < lines["count"], lines
+          PY
+      - name: Save test and coverage evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: swiftpm-coverage
+          path: evidence/
+          retention-days: 3
+
