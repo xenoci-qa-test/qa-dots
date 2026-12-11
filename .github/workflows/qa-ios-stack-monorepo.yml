@@ -1,0 +1,56 @@
+
+name: QA Dots public iOS stack detector in a monorepo
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  stack-detection:
+    if: github.head_ref == 'dots-qa-ios-stack-monorepo' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare repo root and framework-specific subdirectories
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          script="$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/mono/apps/앱 Expo" "$tmp/mono/apps/flutter" "$tmp/mono/apps/capacitor" "$tmp/empty"
+          printf '%s\n' '{"name":"qa-monorepo","private":true,"workspaces":["apps/*"],"devDependencies":{"typescript":"*"}}' > "$tmp/mono/package.json"
+          printf '%s\n' '{"name":"qa-expo","dependencies":{"expo":"*","react-native":"*"}}' > "$tmp/mono/apps/앱 Expo/package.json"
+          printf '%s\n' '{"expo":{"name":"QA Expo","slug":"qa-expo","ios":{"bundleIdentifier":"dev.xenobox.qa.stack"}}}' > "$tmp/mono/apps/앱 Expo/app.json"
+          printf '%s\n' 'name: qa_flutter' 'dependencies:' '  flutter:' '    sdk: flutter' > "$tmp/mono/apps/flutter/pubspec.yaml"
+          printf '%s\n' '{"name":"qa-capacitor","dependencies":{"@capacitor/core":"*","@capacitor/ios":"*"}}' > "$tmp/mono/apps/capacitor/package.json"
+          printf '%s\n' '{"appId":"dev.xenobox.qa.capstack","appName":"QA Capacitor","webDir":"dist"}' > "$tmp/mono/apps/capacitor/capacitor.config.json"
+          python3 - "$script" "$tmp" "$evidence" <<'PY' | tee "$evidence/stack-comparison.jsonl"
+          import json, pathlib, subprocess, sys
+          script, tmp, evidence = map(pathlib.Path, sys.argv[1:])
+          paths = [("empty", "empty"), ("repo-root", "mono"), ("expo", "mono/apps/앱 Expo"),
+                   ("flutter", "mono/apps/flutter"), ("capacitor", "mono/apps/capacitor")]
+          for label, rel in paths:
+              p = subprocess.run([sys.executable, str(script), str(tmp / rel), "--json"],
+                                 text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=15)
+              (evidence / f"{label}.stdout").write_text(p.stdout)
+              (evidence / f"{label}.stderr").write_text(p.stderr)
+              doc = json.loads(p.stdout)
+              print(json.dumps({"case": label, "exit": p.returncode, "stack": doc.get("stack"),
+                   "evidence": doc.get("evidence"), "findings": doc.get("findings"),
+                   "step_count": len(doc.get("steps", []))}, ensure_ascii=False))
+          PY
+      - name: Save synthetic stack detector results
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: ios-stack-detector-monorepo
+          path: evidence/
+          retention-days: 3
+
