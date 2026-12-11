@@ -1,0 +1,72 @@
+
+name: QA Dots Swift package vs native iOS app
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  swift-package-stack:
+    if: github.head_ref == 'dots-qa-swift-package-stack' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: Xeno-CI/skills
+          ref: 49fe83da1ab14de0399be49d32e57024ab7a2861
+          path: public-skills
+          persist-credentials: false
+      - name: Compare actual SwiftPM products with the recommended plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python3 - "$PWD/public-skills/skills/ios-without-mac/scripts/detect_stack.py" <<'PY' | tee evidence/comparison.jsonl
+          import json
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          evidence = pathlib.Path("evidence").resolve()
+          cases = ("portable-cli", "ios-library")
+          def checked(args, cwd):
+              return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=70, check=True).stdout
+
+          with tempfile.TemporaryDirectory() as tmp:
+              for case in cases:
+                  root = pathlib.Path(tmp, case)
+                  source = root / "Sources/QAProduct"
+                  source.mkdir(parents=True)
+                  cli = case == "portable-cli"
+                  platform = "" if cli else "platforms: [.iOS(.v18)],"
+                  product = "executable" if cli else "library"
+                  target = "executableTarget" if cli else "target"
+                  (root / "Package.swift").write_text(
+                      "// swift-tools-version: 6.0\nimport PackageDescription\n"
+                      f'let package = Package(name: "QA", {platform} products: [.{product}(name: "QAProduct", targets: ["QAProduct"])], '
+                      f'targets: [.{target}(name: "QAProduct")])\n', encoding="utf-8")
+                  (source / ("main.swift" if cli else "QAProduct.swift")).write_text(
+                      'print("QA")\n' if cli else 'public func fixture() -> String { "QA" }\n', encoding="utf-8")
+                  manifest = checked(["swift", "package", "dump-package"], root)
+                  plan = checked([sys.executable, sys.argv[1], str(root), "--json"], root)
+                  (evidence / f"{case}-swiftpm.json").write_text(manifest, encoding="utf-8")
+                  (evidence / f"{case}-helper.json").write_text(plan, encoding="utf-8")
+                  spm, helper = json.loads(manifest), json.loads(plan)
+                  kinds = [list(p["type"]) for p in spm["products"]]
+                  assert kinds == [[product]], kinds
+                  project = list(root.rglob("*.xcodeproj"))
+                  assert not project
+                  print(json.dumps({"case": case, "swiftpm_products": kinds, "swiftpm_platforms": spm["platforms"],
+                                    "xcode_project": bool(project), "helper_stack": helper["stack"],
+                                    "helper_mac": helper["steps"][2]["on_mac"]}))
+          PY
+      - name: Save comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: swift-package-stack-diagnostics
+          path: evidence/
+          retention-days: 3
+
