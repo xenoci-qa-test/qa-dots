@@ -1,0 +1,64 @@
+
+name: QA Dots Capacitor iOS preparation plan
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-capacitor-prepare' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          persist-credentials: false
+          path: qa-fixture
+      - name: Compare what a Capacitor build would prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p capacitor-evidence "$s"/{home,tmp,config,npm,project/ios/App/App.xcworkspace}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          cp -R qa-fixture/qa-ios-release/. "$s/project/ios/App/"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          project = s/"project"
+          (project/"capacitor.config.json").write_text(json.dumps({"appId":"dev.example.qa","appName":"QA","webDir":"dist"}))
+          (project/"ios/App/App.xcworkspace/contents.xcworkspacedata").write_text('<Workspace version="1.0"><FileRef location="group:QADotsRelease.xcodeproj"/></Workspace>')
+          env = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          cli = s/"npm/node_modules/@xenoci/box/bin/box.js"
+          for label, lock, script in [("lock-and-build", True, True), ("no-lock", False, True), ("no-build-script", True, False)]:
+              pkg = {"name":"qa-capacitor-fixture","version":"1.0.0","private":True,"dependencies":{"@capacitor/cli":"7.4.0","@capacitor/core":"7.4.0","@capacitor/ios":"7.4.0"}}
+              if script: pkg["scripts"] = {"build":"echo synthetic > marker-web-build-ran.txt"}
+              (project/"package.json").write_text(json.dumps(pkg))
+              f = project/"package-lock.json"
+              if lock: f.write_text(json.dumps({"name":pkg["name"],"version":pkg["version"],"lockfileVersion":3,"packages":{"":{"name":pkg["name"],"dependencies":pkg["dependencies"]}}}))
+              else: f.unlink(missing_ok=True)
+              p = subprocess.run(["node",str(cli),"build","--dry-run","--json"], cwd=project, env=env, capture_output=True, text=True, timeout=18)
+              out = p.stdout.replace(str(s),"<qa-tmp>")
+              err = p.stderr.replace(str(s),"<qa-tmp>")
+              pathlib.Path("capacitor-evidence",label+".txt").write_text(out+"\nSTDERR:\n"+err)
+              events = []
+              try:
+                  events.append(json.loads(out))
+              except ValueError:
+                  for line in out.splitlines():
+                      try: events.append(json.loads(line))
+                      except ValueError: pass
+              plan = next((e["plan"] for e in events if isinstance(e,dict) and "plan" in e), {}) or {}
+              print(json.dumps({"case":label,"exit":p.returncode,"framework":plan.get("framework"),"project":plan.get("project"),"prepare":plan.get("prepare"),"script_ran":(project/"marker-web-build-ran.txt").exists(),"error":err.strip()[:350]}))
+          PY
+      - name: Save Capacitor plan transcripts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-capacitor-prepare
+          path: capacitor-evidence/
+          retention-days: 3
+
