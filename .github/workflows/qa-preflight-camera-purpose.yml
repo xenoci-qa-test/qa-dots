@@ -1,0 +1,56 @@
+
+name: QA Dots preflight camera purpose string type
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-preflight-camera-purpose' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Xeno-CI/skills
+          persist-credentials: false
+          path: public-skills
+      - name: Check camera purpose string without invoking a camera
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p camera-evidence
+          git -C public-skills rev-parse HEAD > camera-evidence/skills-sha.txt
+          python3 - <<'PY'
+          import json, os, pathlib, plistlib, subprocess, sys, tempfile, zipfile
+          script = pathlib.Path("public-skills/skills/testflight-preflight/scripts/preflight.py").resolve()
+          out = pathlib.Path("camera-evidence")
+          cases = [("missing", None), ("whitespace", "   "), ("non-string", 1), ("valid", "Take a receipt photo when you tap Scan.")]
+          with tempfile.TemporaryDirectory() as tmp:
+              clean = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp, "LC_ALL": "C"}
+              project = pathlib.Path(tmp)/"source"
+              project.mkdir()
+              (project/"CameraFixture.swift").write_text("import AVFoundation\nfunc scan() { AVCaptureDevice.requestAccess(for: .video) { _ in } }\n")
+              for label, purpose in cases:
+                  path = pathlib.Path(tmp)/(label+".ipa")
+                  info = {"CFBundleIdentifier": "dev.example.qadots", "CFBundleShortVersionString": "1.0.0", "CFBundleVersion": "42", "UILaunchScreen": {}, "ITSAppUsesNonExemptEncryption": False}
+                  if purpose is not None:
+                      info["NSCameraUsageDescription"] = purpose
+                  privacy = {"NSPrivacyTracking": False, "NSPrivacyAccessedAPITypes": [], "NSPrivacyCollectedDataTypes": []}
+                  with zipfile.ZipFile(path, "w") as z:
+                      z.writestr("Payload/Synthetic.app/Info.plist", plistlib.dumps(info))
+                      z.writestr("Payload/Synthetic.app/PrivacyInfo.xcprivacy", plistlib.dumps(privacy))
+                  p = subprocess.run([sys.executable, str(script), "--ipa", str(path), str(project), "--json"], env=clean, cwd=tmp, capture_output=True, text=True, timeout=15)
+                  data = json.loads(p.stdout)
+                  (out/(label+".json")).write_text(p.stdout.replace(tmp, "<qa-tmp>"))
+                  findings = [{"status": x["status"], "code": x.get("code")} for x in data["findings"] if x["check"] == "purpose string"]
+                  print(json.dumps({"case": label, "fixture_type": type(purpose).__name__, "exit": p.returncode, "verdict": data["verdict"], "camera_findings": findings}))
+          PY
+      - name: Save offline preflight comparison
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-preflight-camera-purpose
+          path: camera-evidence/
+          retention-days: 3
+
