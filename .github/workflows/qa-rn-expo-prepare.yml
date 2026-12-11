@@ -1,0 +1,64 @@
+
+name: QA Dots React Native versus Expo iOS preview
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-rn-expo-prepare' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          persist-credentials: false
+          path: qa-fixture
+      - name: Compare React Native and Expo native project detection
+        shell: bash
+        run: |
+          set -euo pipefail
+          s="$(mktemp -d)"
+          trap 'rm -rf "$s"' EXIT
+          mkdir -p framework-evidence "$s"/{home,tmp,config,npm,project/ios}
+          touch "$s/user.npmrc" "$s/global.npmrc"
+          cp -R qa-fixture/qa-ios-release/. "$s/project/ios/"
+          npm install --ignore-scripts --no-audit --no-fund --fetch-retries 0 --fetch-timeout 20000 --registry https://registry.npmjs.org/ --userconfig "$s/user.npmrc" --globalconfig "$s/global.npmrc" --prefix "$s/npm" @xenoci/box
+          python3 - "$s" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          s = pathlib.Path(sys.argv[1])
+          project = s/"project"
+          (project/"ios/Podfile").write_text("platform :ios, '17.0'\n")
+          env = {"PATH": os.environ["PATH"], "HOME": str(s/"home"), "TMPDIR": str(s/"tmp"), "BOX_CONFIG_DIR": str(s/"config"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1", "LC_ALL": "C"}
+          cli = s/"npm/node_modules/@xenoci/box/bin/box.js"
+          for label in ("rn-native", "rn-no-ios", "expo-no-ios"):
+              pkg = {"name":"qa-mobile-fixture","version":"1.0.0","private":True,"dependencies":{"react-native":"0.81.5","react":"19.1.0"}}
+              if label == "rn-no-ios":
+                  (project/"ios").rename(s/"saved-native-ios")
+              if label == "expo-no-ios":
+                  pkg["dependencies"]["expo"] = "~54.0.0"
+                  (project/"app.json").write_text(json.dumps({"expo":{"name":"QA","slug":"qa-mobile-fixture","ios":{"bundleIdentifier":"dev.example.qa"}}}))
+              (project/"package.json").write_text(json.dumps(pkg))
+              p = subprocess.run(["node",str(cli),"build","--dry-run","--json"], cwd=project, env=env, capture_output=True, text=True, timeout=18)
+              out = p.stdout.replace(str(s),"<qa-tmp>")
+              err = p.stderr.replace(str(s),"<qa-tmp>")
+              pathlib.Path("framework-evidence",label+".txt").write_text(out+"\nSTDERR:\n"+err)
+              events = []
+              try:
+                  events.append(json.loads(out))
+              except ValueError:
+                  for line in out.splitlines():
+                      try: events.append(json.loads(line))
+                      except ValueError: pass
+              plan = next((e["plan"] for e in events if isinstance(e,dict) and "plan" in e), {}) or {}
+              print(json.dumps({"case":label,"exit":p.returncode,"framework":plan.get("framework"),"project":plan.get("project"),"prepare":plan.get("prepare"),"ios_directory_present":(project/"ios").is_dir(),"error":err.strip()[:350]}))
+          PY
+      - name: Save React Native and Expo plan transcripts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qa-rn-expo-prepare
+          path: framework-evidence/
+          retention-days: 3
+
