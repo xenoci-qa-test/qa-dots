@@ -1,0 +1,52 @@
+
+name: QA Cargo offline integration test
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-cargo-offline-integration-unicode-path' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Test a local dependency in a Korean workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          project="$work/한글 작업 폴더"
+          mkdir -p "$project/src" "$project/tests" "$project/dep/src"
+          cd "$project"
+          cat > Cargo.toml <<'TOML'
+          [package]
+          name = "qa_app"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          qa_dep = { path = "dep" }
+          TOML
+          cat > dep/Cargo.toml <<'TOML'
+          [package]
+          name = "qa_dep"
+          version = "0.1.0"
+          edition = "2021"
+          TOML
+          cat > dep/src/lib.rs <<'RUST'
+          pub fn caption() -> &'static str { "한글 결과" }
+          RUST
+          printf '%s\n' 'pub use qa_dep::caption;' > src/lib.rs
+          cat > tests/local_report.rs <<'RUST'
+          #[test]
+          fn local_dependency_returns_korean_caption() {
+              assert_eq!(qa_app::caption(), "한글 결과");
+          }
+          RUST
+          cargo generate-lockfile --offline
+          cargo test --locked --offline --test local_report | tee result.log
+          grep -F 'local_dependency_returns_korean_caption ... ok' result.log
+          grep -F '1 passed; 0 failed' result.log
+          echo CARGO_OFFLINE_INTEGRATION_UNICODE_PATH_QA_OK
+
