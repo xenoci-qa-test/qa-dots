@@ -1,0 +1,44 @@
+
+name: QA Git checkout script line endings
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  line-endings:
+    if: github.head_ref == 'dots-qa-git-checkout-script-line-endings' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare normalized scripts and raw fixtures
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          git init -q "$root/src"
+          cd "$root/src"
+          git config core.autocrlf false
+          git config user.name QA
+          git config user.email qa@example.invalid
+          printf '%s\n' '*.sh text eol=lf' '*.fixture -text' > .gitattributes
+          printf '#!/bin/bash\r\nprintf "%%s\\n" "한글 출력"\r\n' > '빌드.sh'
+          cp '빌드.sh' '원본.fixture'
+          git add -- .gitattributes '빌드.sh' '원본.fixture'
+          git -c commit.gpgsign=false commit -qm 'Add line ending fixtures'
+          git -c core.autocrlf=true clone -q --local "$root/src" "$root/copied"
+          cd "$root/copied"
+          git ls-files --eol
+          python3 - <<'PY'
+          from pathlib import Path
+          script = Path("빌드.sh").read_bytes()
+          raw = Path("원본.fixture").read_bytes()
+          assert raw.count(b"\r\n") == 2, repr(raw)
+          assert script == raw.replace(b"\r\n", b"\n"), repr(script)
+          print("fixture_crlf=2 script_lf=2")
+          PY
+          result="$(bash '빌드.sh')"
+          test "$result" = '한글 출력'
+          echo GIT_CHECKOUT_SCRIPT_LINE_ENDINGS_QA_OK
+
