@@ -1,0 +1,57 @@
+
+name: QA macOS plutil truncated configuration
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-plutil-truncated-config' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate and convert config without changing inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          config = {"Title": "설정 🧪", "Enabled": False, "Timeout": 15}
+          xml = plistlib.dumps(config, fmt=plistlib.FMT_XML)
+          Path("정상 설정.plist").write_bytes(xml)
+          Path("손상 설정.plist").write_bytes(xml.split(b"</dict>")[0])
+          PY
+          cp '손상 설정.plist' broken-before
+          cp '정상 설정.plist' valid-before
+          plutil -lint -- '정상 설정.plist'
+          rc=0
+          plutil -lint -- '손상 설정.plist' > lint.log 2>&1 || rc=$?
+          test "$rc" -ne 0
+          grep -F '손상 설정.plist' lint.log
+          rc=0
+          plutil -convert binary1 -o '실패 출력.plist' -- '손상 설정.plist' > convert.log 2>&1 || rc=$?
+          test "$rc" -ne 0
+          test -s convert.log
+          test ! -e '실패 출력.plist'
+          cmp broken-before '손상 설정.plist'
+          plutil -convert binary1 -o '정상 출력.plist' -- '정상 설정.plist'
+          cmp valid-before '정상 설정.plist'
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          out = Path("정상 출력.plist").read_bytes()
+          assert out.startswith(b"bplist00")
+          data = plistlib.loads(out)
+          assert data["Title"] == "설정 🧪"
+          assert data["Enabled"] is False
+          assert type(data["Timeout"]) is int and data["Timeout"] == 15
+          PY
+          echo MACOS_PLUTIL_TRUNCATED_CONFIG_QA_OK
+
