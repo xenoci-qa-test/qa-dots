@@ -1,0 +1,59 @@
+
+name: QA macOS iconset dimensions
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-iconutil-iconset-dimensions' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Round-trip a complete iconset and probe a wrong pixel size
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          python3 - <<'PY'
+          import pathlib
+          import struct
+          import zlib
+
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+          def png(size):
+              header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              row = b"\x00" + b"\x20\x70\xaa\xff" * size
+              return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(row * size)) + chunk(b"IEND", b"")
+
+          iconset = pathlib.Path("QA.iconset")
+          iconset.mkdir()
+          for points in (16, 32, 128, 256, 512):
+              for scale, suffix in ((1, ""), (2, "@2x")):
+                  (iconset / f"icon_{points}x{points}{suffix}.png").write_bytes(png(points * scale))
+          pathlib.Path("wrong.png").write_bytes(png(32))
+          PY
+          iconutil -c icns -o QA.icns QA.iconset
+          iconutil -c iconset -o Roundtrip.iconset QA.icns
+          sips -g pixelWidth -g pixelHeight Roundtrip.iconset/icon_512x512@2x.png > dimensions.log
+          grep -F 'pixelWidth: 1024' dimensions.log
+          grep -F 'pixelHeight: 1024' dimensions.log
+          cp wrong.png QA.iconset/icon_512x512@2x.png
+          rc=0
+          iconutil -c icns -o Wrong.icns QA.iconset > wrong.log 2>&1 || rc=$?
+          printf 'wrong_icon_exit=%s\n' "$rc"
+          cat wrong.log
+          if [ "$rc" -eq 0 ]; then
+            test -s Wrong.icns
+            echo WRONG_ICON_ACCEPTED
+          else
+            test -s wrong.log
+            echo WRONG_ICON_REJECTED
+          fi
+          echo MACOS_ICONUTIL_ICONSET_DIMENSIONS_QA_OK
+
