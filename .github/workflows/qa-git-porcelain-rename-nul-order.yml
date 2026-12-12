@@ -1,0 +1,47 @@
+
+name: QA Git porcelain rename path order
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-git-porcelain-rename-nul-order' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check rename path order and preserve literal newline
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+          import tempfile
+          import unicodedata
+
+          with tempfile.TemporaryDirectory() as root:
+              def git(*args):
+                  return subprocess.check_output(["git", "-C", root, *args])
+              git("init", "-q", "-b", "main")
+              git("config", "user.name", "QA")
+              git("config", "user.email", "qa@example.invalid")
+              git("config", "commit.gpgsign", "false")
+              old = "이전 파일.txt"
+              new = "새 이름\n두 번째 줄.txt"
+              pathlib.Path(root, old).write_bytes(b"fixture\n")
+              git("add", "--", old)
+              git("commit", "-qm", "base")
+              git("mv", "--", old, new)
+              status = git("status", "--porcelain=v1", "-z", "--renames")
+              first, second, trailing = status.split(b"\0")
+              assert first[:3] == b"R  " and trailing == b"", repr(status)
+              nfc = lambda value: unicodedata.normalize("NFC", value)
+              assert nfc(first[3:].decode()) == new, repr(status)
+              assert nfc(second.decode()) == old, repr(status)
+              assert pathlib.Path(root, new).read_bytes() == b"fixture\n"
+              print("rename_order=destination,source newline_preserved=true")
+              print("GIT_PORCELAIN_RENAME_NUL_ORDER_QA_OK")
+          PY
+
