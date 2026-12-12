@@ -1,0 +1,71 @@
+
+name: QA public iOS starter exact XCTest
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-ios-public-starter-exact-xctest' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Run the public starter without the Box dispatch action
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          revision=1e0c6de982e50da9c416af251e194ad6d0b4844f
+          git init -q "$work/starter"
+          cd "$work/starter"
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch --no-tags --depth=1 https://github.com/Xeno-CI/xenobox-ios-starter.git "$revision"
+          git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$revision"
+          echo "starter_revision=$revision"
+          command -v xcodegen || { echo 'xcodegen is not installed on this runner' >&2; exit 5; }
+          xcodegen generate
+          xcrun simctl list devices available -j > "$work/devices.json"
+          device="$(python3 - "$work/devices.json" <<'PY'
+          import json
+          import sys
+
+          devices = json.load(open(sys.argv[1]))["devices"]
+          candidates = []
+          for runtime, members in devices.items():
+              if not runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+                  continue
+              version = tuple(map(int, runtime.split("iOS-", 1)[1].split("-")))
+              if version < (17, 0):
+                  continue
+              for item in members:
+                  if item.get("isAvailable") and item["name"].startswith("iPhone"):
+                      candidates.append((version, item["state"] == "Booted", item["name"], item["udid"]))
+          if not candidates:
+              raise SystemExit("No available iPhone simulator for iOS 17 or newer")
+          print(max(candidates)[-1])
+          PY
+          )"
+          xcodebuild -project Starter.xcodeproj -scheme Starter \
+            -destination "platform=iOS Simulator,id=$device" \
+            -parallel-testing-enabled NO \
+            -derivedDataPath "$work/DerivedData" \
+            -resultBundlePath "$work/Starter.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$work/xcodebuild.log" 2>&1 || {
+              tail -n 100 "$work/xcodebuild.log"
+              exit 1
+            }
+          grep -F "testCounterStartsAtZeroAndIncrements" "$work/xcodebuild.log"
+          xcrun xcresulttool get test-results summary --path "$work/Starter.xcresult" > "$work/summary.json"
+          python3 - "$work/summary.json" <<'PY'
+          import json
+          import sys
+
+          summary = json.load(open(sys.argv[1]))
+          actual = tuple(summary[key] for key in ("totalTestCount", "passedTests", "failedTests", "skippedTests"))
+          print("total=%d passed=%d failed=%d skipped=%d" % actual)
+          assert actual == (1, 1, 0, 0), summary
+          PY
+          echo IOS_PUBLIC_STARTER_EXACT_XCTEST_QA_OK
+
