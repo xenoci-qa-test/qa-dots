@@ -1,0 +1,46 @@
+
+name: QA Git bundle prerequisite recovery
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-git-bundle-prerequisite-recovery' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate an incremental bundle with and without its base
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          git init -q -b main source
+          git -C source config user.name 'QA Fixture'
+          git -C source config user.email 'qa@example.invalid'
+          printf 'baseline\n' > 'source/빌드 로그.txt'
+          git -C source add .
+          git -C source commit -qm baseline
+          base="$(git -C source rev-parse HEAD)"
+          git -C source bundle create "$tmp/base.bundle" main
+          printf 'updated\n' > 'source/빌드 로그.txt'
+          git -C source commit -qam update
+          expected="$(git -C source rev-parse HEAD)"
+          git -C source bundle create "$tmp/delta.bundle" "$base..main"
+          git init -q -b main receiver
+          rc=0
+          git -C receiver bundle verify "$tmp/delta.bundle" > missing.log 2>&1 || rc=$?
+          test "$rc" -ne 0
+          grep -F "$base" missing.log
+          git -C receiver fetch -q "$tmp/base.bundle" main:refs/heads/base
+          git -C receiver bundle verify "$tmp/delta.bundle"
+          git -C receiver fetch -q "$tmp/delta.bundle" main:refs/heads/recovered
+          git -C receiver checkout -q recovered
+          test "$(git -C receiver rev-parse HEAD)" = "$expected"
+          cmp 'source/빌드 로그.txt' 'receiver/빌드 로그.txt'
+          echo GIT_BUNDLE_PREREQUISITE_RECOVERY_QA_OK
+
