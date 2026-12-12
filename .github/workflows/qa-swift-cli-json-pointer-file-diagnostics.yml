@@ -1,0 +1,71 @@
+
+name: QA Swift CLI JSON pointer file diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-cli-json-pointer-file-diagnostics' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Distinguish missing input from missing and null values
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > main.swift <<'SWIFT'
+          import Foundation
+          import Darwin
+
+          func fail(_ message: String, _ code: Int32) -> Never {
+              FileHandle.standardError.write(Data((message + "\n").utf8))
+              exit(code)
+          }
+
+          guard CommandLine.arguments.count == 3 else { fail("사용법 오류", 2) }
+          let args = CommandLine.arguments
+          let source = URL(fileURLWithPath: args[1])
+          let data: Data
+          do { data = try Data(contentsOf: source) }
+          catch { fail("입력 파일 읽기 실패", 3) }
+          let pointer = args[2]
+          guard pointer.hasPrefix("/") else { fail("경로 형식 오류", 2) }
+          var value: Any
+          do { value = try JSONSerialization.jsonObject(with: data) }
+          catch { fail("JSON 읽기 실패", 3) }
+          for part in pointer.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
+              let key = String(part).replacingOccurrences(of: "~1", with: "/")
+                  .replacingOccurrences(of: "~0", with: "~")
+              guard let object = value as? [String: Any], let next = object[key] else {
+                  fail("경로에 값이 없음: " + pointer, 4)
+              }
+              value = next
+          }
+          let encoded = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
+          FileHandle.standardOutput.write(encoded + Data([10]))
+          SWIFT
+          xcrun swiftc main.swift -o query
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          name = "한글 입력.json"
+          Path(name).write_text(json.dumps({"한글/경로": {"~상태": None, "완료": False}}, ensure_ascii=False), encoding="utf-8")
+
+          def check(file, pointer, code, stdout, stderr):
+              run = subprocess.run(["./query", file, pointer], capture_output=True)
+              assert (run.returncode, run.stdout, run.stderr) == (code, stdout.encode(), stderr.encode()), run
+
+          check(name, "/한글~1경로/~0상태", 0, "null\n", "")
+          check(name, "/한글~1경로/완료", 0, "false\n", "")
+          check(name, "/한글~1경로/없음", 4, "", "경로에 값이 없음: /한글~1경로/없음\n")
+          check("없는 파일.json", "/한글~1경로/완료", 3, "", "입력 파일 읽기 실패\n")
+          PY
+          echo SWIFT_CLI_JSON_POINTER_FILE_DIAGNOSTICS_QA_OK
+
