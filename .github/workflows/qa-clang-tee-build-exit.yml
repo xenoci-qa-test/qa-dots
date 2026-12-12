@@ -1,0 +1,39 @@
+
+name: QA Clang build exit through tee
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  build-log:
+    if: github.head_ref == 'dots-qa-clang-tee-build-exit' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare exit and diagnostic with and without pipefail
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          cd "$root"
+          mkdir '한글 소스'
+          printf '%s\n' '#error QA_EXPECTED_COMPILER_FAILURE' > '한글 소스/demo.c'
+          set +e
+          (set +o pipefail; xcrun clang '한글 소스/demo.c' -o broken 2>&1 | tee plain.log)
+          plain=$?
+          (set -o pipefail; xcrun clang '한글 소스/demo.c' -o broken 2>&1 | tee strict.log)
+          strict=$?
+          set -e
+          printf 'without_pipefail=%s\nwith_pipefail=%s\n' "$plain" "$strict"
+          test "$plain" -eq 0
+          test "$strict" -ne 0
+          test ! -e broken
+          grep -F '한글 소스/demo.c:1:' strict.log | grep -F 'error: QA_EXPECTED_COMPILER_FAILURE'
+          cmp plain.log strict.log
+          printf '%s\n' 'int main(void) { return 0; }' > '한글 소스/demo.c'
+          (set -o pipefail; xcrun clang '한글 소스/demo.c' -o fixed 2>&1 | tee fixed.log)
+          ./fixed
+          echo CLANG_TEE_BUILD_EXIT_QA_OK
+
