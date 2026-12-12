@@ -1,0 +1,77 @@
+
+name: QA Swift CLI validated atomic replace
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-cli-validated-atomic-replace' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Preserve an older report on invalid input
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > main.swift <<'SWIFT'
+          import Foundation
+          import Darwin
+
+          struct Report: Codable {
+              let title: String
+              let count: Int
+          }
+
+          let source = URL(fileURLWithPath: CommandLine.arguments[1])
+          let target = URL(fileURLWithPath: CommandLine.arguments[2])
+          let report: Report
+          do {
+              report = try JSONDecoder().decode(Report.self, from: Data(contentsOf: source))
+          } catch {
+              FileHandle.standardError.write(Data("입력 보고서 오류\n".utf8))
+              exit(3)
+          }
+          do {
+              let encoder = JSONEncoder()
+              encoder.outputFormatting = [.sortedKeys]
+              try encoder.encode(report).write(to: target, options: [.atomic])
+              print("saved")
+          } catch {
+              FileHandle.standardError.write(Data("보고서 저장 오류\n".utf8))
+              exit(4)
+          }
+          SWIFT
+          xcrun swiftc main.swift -o report-cli
+          printf '%s' '{"title":"기존 📄","count":1}' > original.json
+          cp original.json '한글 보고서.json'
+          printf '%s' '{"title":"오류","count":"2"}' > bad.json
+          printf '%s' '{"title":"신규 📄","count":2}' > good.json
+          rc=0
+          ./report-cli bad.json '한글 보고서.json' > bad.out 2> bad.err || rc=$?
+          test "$rc" -eq 3
+          test ! -s bad.out
+          grep -Fx '입력 보고서 오류' bad.err
+          cmp original.json '한글 보고서.json'
+          mkdir target-dir
+          cp original.json target-dir/existing.json
+          rc=0
+          ./report-cli good.json target-dir > io.out 2> io.err || rc=$?
+          test "$rc" -eq 4
+          test ! -s io.out
+          grep -Fx '보고서 저장 오류' io.err
+          cmp original.json target-dir/existing.json
+          test "$(./report-cli good.json '한글 보고서.json')" = saved
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("한글 보고서.json").read_bytes())
+          assert report == {"title": "신규 📄", "count": 2}, report
+          PY
+          echo SWIFT_CLI_VALIDATED_ATOMIC_REPLACE_QA_OK
+
