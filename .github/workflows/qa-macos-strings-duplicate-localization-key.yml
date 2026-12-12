@@ -1,0 +1,53 @@
+
+name: QA macOS duplicate localization keys
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-strings-duplicate-localization-key' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare localization lint and effective values
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          mkdir -p Unique.bundle/Contents/Resources Duplicate.bundle/Contents/Resources
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          for name in ("Unique", "Duplicate"):
+              root = Path(f"{name}.bundle/Contents")
+              info = {"CFBundleIdentifier": f"dev.qa.{name.lower()}", "CFBundlePackageType": "BNDL"}
+              (root / "Info.plist").write_bytes(plistlib.dumps(info))
+              lines = ['"greeting" = "안녕하세요";']
+              if name == "Duplicate":
+                  lines.append('"greeting" = "다른 문구";')
+              (root / "Resources" / "Localizable.strings").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          plutil -lint Unique.bundle/Contents/Resources/Localizable.strings
+          rc=0
+          plutil -lint Duplicate.bundle/Contents/Resources/Localizable.strings || rc=$?
+          printf 'duplicate_lint_exit=%s\n' "$rc"
+          cat > Probe.swift <<'SWIFT'
+          import Foundation
+          func read(_ name: String) -> String {
+              guard let bundle = Bundle(path: FileManager.default.currentDirectoryPath + "/" + name + ".bundle") else {
+                  fatalError("bundle not found: " + name)
+              }
+              return bundle.localizedString(forKey: "greeting", value: "MISSING", table: nil)
+          }
+          let clean = read("Unique")
+          precondition(clean == "안녕하세요", clean)
+          print("unique_effective=\(clean)")
+          print("duplicate_effective=\(read("Duplicate"))")
+          SWIFT
+          xcrun swift Probe.swift
+          echo MACOS_STRINGS_DUPLICATE_LOCALIZATION_KEY_QA_OK
+
