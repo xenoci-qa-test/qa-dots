@@ -1,0 +1,45 @@
+
+name: QA Simulator available device inventory
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.head_ref == 'dots-qa-simctl-available-device-inventory' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare full and available device lists without booting
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          cd "$root"
+          xcrun simctl list devices -j > all.json
+          xcrun simctl list devices available -j > available.json
+          python3 - <<'PY'
+          import json
+          def read(path):
+              with open(path, encoding="utf-8") as file:
+                  groups = json.load(file)["devices"]
+              pairs = [(runtime, d["udid"], d["isAvailable"])
+                       for runtime, rows in groups.items() for d in rows]
+              assert len({d[1] for d in pairs}) == len(pairs), "duplicate UUID"
+              return pairs
+          all_devices = read("all.json")
+          filtered = read("available.json")
+          expected = {(r, u) for r, u, a in all_devices if a}
+          actual = {(r, u) for r, u, a in filtered if a}
+          assert all(a for _, _, a in filtered), "unavailable device in available list"
+          assert actual == expected, (expected - actual, actual - expected)
+          iphones_and_ipads = sum(r.startswith("com.apple.CoreSimulator.SimRuntime.iOS-")
+                                 for r, _ in actual)
+          print(f"total={len(all_devices)} available={len(actual)} "
+                f"excluded={len(all_devices)-len(actual)} ios_available={iphones_and_ipads}")
+          assert iphones_and_ipads > 0, "no available iOS device in runner inventory"
+          print("SIMCTL_AVAILABLE_DEVICE_INVENTORY_QA_OK")
+          PY
+
