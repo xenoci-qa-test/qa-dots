@@ -1,0 +1,60 @@
+
+name: QA macOS PDFKit page rotation roundtrip
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-pdfkit-page-rotation-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Round-trip a selectively rotated PDF
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > Verify.swift <<'SWIFT'
+          import Foundation
+          import CoreGraphics
+          import PDFKit
+
+          let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+          let input = root.appendingPathComponent("원본 문서.pdf")
+          let output = root.appendingPathComponent("회전 결과.pdf")
+          var media = CGRect(x: 0, y: 0, width: 200, height: 320)
+          guard let context = CGContext(input as CFURL, mediaBox: &media, nil) else {
+              fatalError("Could not create fixture PDF")
+          }
+          for i in 0..<2 {
+              context.beginPDFPage(nil)
+              context.setFillColor(gray: 0.2, alpha: 1)
+              context.fill(CGRect(x: 20 + i * 25, y: 30, width: 60, height: 20))
+              context.endPDFPage()
+          }
+          context.closePDF()
+          guard let baseline = PDFDocument(url: input), baseline.pageCount == 2 else {
+              fatalError("Fixture page count mismatch")
+          }
+          let original = try Data(contentsOf: input)
+          precondition(baseline.page(at: 0)?.rotation == 0)
+          precondition(baseline.page(at: 1)?.rotation == 0)
+          baseline.page(at: 1)?.rotation = 90
+          precondition(baseline.write(to: output))
+          guard let reopened = PDFDocument(url: output), reopened.pageCount == 2 else {
+              fatalError("Reopened page count mismatch")
+          }
+          precondition(reopened.page(at: 0)?.rotation == 0)
+          precondition(reopened.page(at: 1)?.rotation == 90)
+          let currentInput = try Data(contentsOf: input)
+          precondition(currentInput == original)
+          print("pages=2 rotations=0,90 original=unchanged")
+          print("MACOS_PDFKIT_PAGE_ROTATION_ROUNDTRIP_QA_OK")
+          SWIFT
+          xcrun swiftc Verify.swift -framework PDFKit -framework CoreGraphics -o verify-pdf
+          ./verify-pdf
+
