@@ -1,3 +1,48 @@
 
-{"name":"QA SQLite WAL readers retain a snapshot until their transaction ends","on":{"pull_request":{"types":["opened"]}},"permissions":{"contents":"read"},"jobs":{"qa":{"if":"github.head_ref == 'dots-qa-python-sqlite-wal-reader-snapshot' && github.event.pull_request.head.repo.full_name == github.repository","runs-on":"xenoci-macos-latest","timeout-minutes":4,"steps":[{"name":"Verify reader snapshot and committed change through two SQLite connections","shell":"bash","run":"set -euo pipefail\nmkdir -p evidence\nout=\"$PWD/evidence\"\ntmp=$(mktemp -d \"${RUNNER_TEMP:-/tmp}/qa-sqlite-snapshot.XXXXXX\")\ntrap 'rm -rf \"$tmp\"' EXIT\ncd \"$tmp\"\npython3 - <<'PY' | tee \"$out/result.log\"\nfrom contextlib import closing\nimport sqlite3\n\npath = \"fixture.sqlite\"\nwith closing(sqlite3.connect(path, isolation_level=None, timeout=2)) as writer:\n    mode, = writer.execute(\"PRAGMA journal_mode=WAL\").fetchone()\n    assert mode == \"wal\", mode\n    writer.execute(\"CREATE TABLE fixture (id INTEGER PRIMARY KEY, value TEXT NOT NULL)\")\n    writer.execute(\"INSERT INTO fixture VALUES (?, ?)\", (1, \"before\"))\n    with closing(sqlite3.connect(path, isolation_level=None, timeout=2)) as reader:\n        def value(db):\n            return db.execute(\"SELECT value FROM fixture WHERE id = 1\").fetchone()[0]\n        reader.execute(\"BEGIN\")\n        assert value(reader) == \"before\"\n        writer.execute(\"BEGIN IMMEDIATE\")\n        writer.execute(\"UPDATE fixture SET value = ? WHERE id = 1\", (\"after\",))\n        assert value(writer) == \"after\"\n        assert value(reader) == \"before\"\n        writer.execute(\"COMMIT\")\n        assert value(reader) == \"before\"\n        print(\"open reader after writer commit: before\")\n        reader.execute(\"COMMIT\")\n        assert value(reader) == \"after\"\n        print(\"reader after ending its transaction: after\")\nprint(\"PY_SQLITE_WAL_SNAPSHOT_QA_OK\")\nPY"},{"if":"always()","uses":"actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f","with":{"name":"qa-python-sqlite-wal-reader-snapshot","path":"evidence/","retention-days":3}}]}}}
+name: QA SQLite WAL reader snapshot
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-python-sqlite-wal-reader-snapshot' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify reader snapshot during a concurrent write
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          python3 - "$tmp/catalog.sqlite" <<'PY'
+          import sqlite3
+          import sys
+          from contextlib import closing
+
+          path = sys.argv[1]
+          with closing(sqlite3.connect(path, isolation_level=None, timeout=2)) as writer:
+              mode = writer.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+              assert mode == "wal", mode
+              writer.execute("CREATE TABLE catalog (title TEXT NOT NULL)")
+              writer.execute("INSERT INTO catalog VALUES (?)", ("이전",))
+              with closing(sqlite3.connect(path, isolation_level=None, timeout=2)) as reader:
+                  def titles(conn):
+                      return [row[0] for row in conn.execute("SELECT title FROM catalog ORDER BY rowid")]
+                  reader.execute("BEGIN")
+                  assert titles(reader) == ["이전"]
+                  writer.execute("BEGIN IMMEDIATE")
+                  writer.execute("INSERT INTO catalog VALUES (?)", ("새 항목",))
+                  writer.execute("COMMIT")
+                  assert titles(writer) == ["이전", "새 항목"]
+                  old = titles(reader)
+                  assert old == ["이전"], old
+                  reader.execute("COMMIT")
+                  fresh = titles(reader)
+                  assert fresh == ["이전", "새 항목"], fresh
+                  print(f"journal={mode} pinned_rows={len(old)} refreshed_rows={len(fresh)}")
+          print("PYTHON_SQLITE_WAL_READER_SNAPSHOT_QA_OK")
+          PY
 
