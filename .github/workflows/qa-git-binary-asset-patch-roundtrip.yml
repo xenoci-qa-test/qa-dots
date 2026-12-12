@@ -1,0 +1,45 @@
+
+name: QA Git binary asset patch roundtrip
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-git-binary-asset-patch-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify a binary asset patch against good and stale inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          git init -q -b main producer
+          git -C producer config user.name 'QA Fixture'
+          git -C producer config user.email 'qa@example.invalid'
+          printf '\000QA-base\377\n' > 'producer/테스트 자산.bin'
+          git -C producer add .
+          git -C producer commit -qm base
+          git clone -q producer receiver
+          printf '\000QA-update\376\n' > 'producer/테스트 자산.bin'
+          git -C producer diff --binary --full-index > change.patch
+          grep -Fx 'GIT binary patch' change.patch
+          printf '\000QA-stale\375\n' > 'receiver/테스트 자산.bin'
+          cp 'receiver/테스트 자산.bin' stale.bin
+          rc=0
+          git -C receiver apply --check "$tmp/change.patch" > stale.log 2>&1 || rc=$?
+          printf 'stale_check_exit=%s\n' "$rc"
+          cat stale.log
+          test "$rc" -ne 0
+          cmp stale.bin 'receiver/테스트 자산.bin'
+          git -C receiver restore --worktree -- '테스트 자산.bin'
+          git -C receiver apply --check "$tmp/change.patch"
+          git -C receiver apply "$tmp/change.patch"
+          cmp 'producer/테스트 자산.bin' 'receiver/테스트 자산.bin'
+          echo GIT_BINARY_ASSET_PATCH_ROUNDTRIP_QA_OK
+
