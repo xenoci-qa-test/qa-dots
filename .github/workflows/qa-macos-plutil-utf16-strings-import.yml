@@ -1,0 +1,38 @@
+
+name: QA macOS UTF-16 strings import
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-plutil-utf16-strings-import' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Import a legacy localization fixture and compare values
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          python3 - "$tmp/Localizable.strings" <<'PY'
+          from pathlib import Path
+          import sys
+          source = '"welcome" = "한글 🧪";\n"empty" = "";\n' + r'"quote" = "He said \"hi\"";' + '\n'
+          Path(sys.argv[1]).write_bytes(b"\xff\xfe" + source.encode("utf-16-le"))
+          PY
+          plutil -lint "$tmp/Localizable.strings"
+          plutil -convert xml1 -o "$tmp/strings.plist" "$tmp/Localizable.strings"
+          python3 - "$tmp/strings.plist" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+          actual = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          expected = {"welcome": "한글 🧪", "empty": "", "quote": 'He said "hi"'}
+          assert actual == expected, actual
+          print("entries=3 korean_and_emoji=preserved empty=preserved quotes=preserved")
+          print("MACOS_PLUTIL_UTF16_STRINGS_IMPORT_QA_OK")
+          PY
+
