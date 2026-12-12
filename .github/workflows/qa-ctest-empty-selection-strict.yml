@@ -2,7 +2,7 @@
 name: QA CTest empty selection strict mode
 on:
   pull_request:
-    types: [opened]
+    types: [opened, synchronize]
 permissions:
   contents: read
 jobs:
@@ -25,14 +25,35 @@ jobs:
           add_test(NAME actual_smoke COMMAND cmake -E echo "actual smoke ran")
           CMAKE
           cmake -S . -B build
-          ctest --test-dir build -R '^typo_smoke$' --no-tests=ignore > empty.log 2>&1
-          grep -F 'No tests were found' empty.log
-          rc=0
-          ctest --test-dir build -R '^typo_smoke$' --no-tests=error > strict.log 2>&1 || rc=$?
-          test "$rc" -ne 0
-          printf 'empty strict exit=%s\n' "$rc"
-          grep -F 'No tests were found' strict.log
-          ctest --test-dir build -R '^actual_smoke$' --no-tests=error -V > selected.log 2>&1
-          grep -F '100% tests passed, 0 tests failed out of 1' selected.log
-          echo CTEST_EMPTY_SELECTION_STRICT_QA_OK
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          def check(pattern, expected):
+              data = json.loads(subprocess.check_output(
+                  ["ctest", "--test-dir", "build", "-R", pattern, "--show-only=json-v1"]))
+              names = [case["name"] for case in data["tests"]]
+              print(f"{pattern} selected={len(names)}", flush=True)
+              assert names == expected, names
+
+          def run(label, pattern, mode):
+              job = subprocess.run(["ctest", "--test-dir", "build", "-R", pattern,
+                                    f"--no-tests={mode}", "-V"],
+                                   capture_output=True, text=True)
+              print(f"{label} exit={job.returncode}", flush=True)
+              print(job.stdout, end="", flush=True)
+              print(job.stderr, end="", flush=True)
+              return job
+
+          check("^typo_smoke$", [])
+          check("^actual_smoke$", ["actual_smoke"])
+          ignored = run("empty ignore", "^typo_smoke$", "ignore")
+          strict = run("empty strict", "^typo_smoke$", "error")
+          selected = run("one strict", "^actual_smoke$", "error")
+          assert ignored.returncode == 0
+          assert strict.returncode != 0
+          assert selected.returncode == 0
+          assert "actual smoke ran" in selected.stdout
+          print("CTEST_EMPTY_SELECTION_STRICT_QA_OK")
+          PY
 
