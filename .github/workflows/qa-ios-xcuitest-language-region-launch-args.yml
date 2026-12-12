@@ -1,0 +1,120 @@
+
+name: QA iOS language and region launch arguments
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-ios-xcuitest-language-region-launch-args' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify independent language and region overrides
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          mkdir App UITests
+          cat > project.yml <<'YML'
+          name: LocaleProbe
+          options:
+            bundleIdPrefix: dev.xenoci.qa
+            deploymentTarget:
+              iOS: "17.0"
+          settings:
+            base:
+              GENERATE_INFOPLIST_FILE: YES
+              CODE_SIGNING_ALLOWED: NO
+          targets:
+            LocaleProbe:
+              type: application
+              platform: iOS
+              sources: [App]
+            LocaleProbeUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [UITests]
+              dependencies:
+                - target: LocaleProbe
+          schemes:
+            LocaleProbe:
+              build:
+                targets:
+                  LocaleProbe: all
+                  LocaleProbeUITests: [test]
+              test:
+                targets: [LocaleProbeUITests]
+          YML
+          cat > App/Probe.swift <<'SWIFT'
+          import SwiftUI
+
+          @main
+          struct LocaleProbe: App {
+              var body: some Scene {
+                  WindowGroup {
+                      let defaults = UserDefaults.standard
+                      let raw = defaults.object(forKey: "AppleLanguages")
+                      let languages = (raw as? [String])?.joined(separator: ",") ?? (raw as? String ?? "")
+                      let locale = defaults.string(forKey: "AppleLocale") ?? ""
+                      VStack {
+                          Text(languages).accessibilityIdentifier("language-probe")
+                          Text(locale).accessibilityIdentifier("locale-probe")
+                      }
+                  }
+              }
+          }
+          SWIFT
+          cat > UITests/ProbeTest.swift <<'SWIFT'
+          import XCTest
+
+          final class ProbeTest: XCTestCase {
+              func testLanguageAndRegionReachTheAppIndependently() {
+                  let app = XCUIApplication()
+                  app.launchArguments = ["-AppleLanguages", "(ko)", "-AppleLocale", "en_US"]
+                  app.launch()
+                  let language = app.staticTexts["language-probe"]
+                  let region = app.staticTexts["locale-probe"]
+                  XCTAssertTrue(language.waitForExistence(timeout: 15))
+                  XCTAssertTrue(region.exists)
+                  XCTAssertEqual(language.label.trimmingCharacters(in: CharacterSet(charactersIn: "()")), "ko")
+                  XCTAssertEqual(region.label, "en_US")
+              }
+          }
+          SWIFT
+          xcodegen generate
+          xcrun simctl list devices available -j > devices.json
+          device="$(python3 - <<'PY'
+          import json
+
+          devices = json.load(open("devices.json"))["devices"]
+          iphones = []
+          for runtime, members in devices.items():
+              if not runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+                  continue
+              version = tuple(map(int, runtime.split("iOS-", 1)[1].split("-")))
+              if version < (17, 0):
+                  continue
+              iphones.extend((version, d["state"] == "Booted", d["udid"]) for d in members
+                             if d.get("isAvailable") and d["name"].startswith("iPhone"))
+          if not iphones:
+              raise SystemExit("No available iPhone simulator")
+          print(max(iphones)[-1])
+          PY
+          )"
+          xcodebuild -project LocaleProbe.xcodeproj -scheme LocaleProbe \
+            -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO \
+            -derivedDataPath "$work/DerivedData" -resultBundlePath "$work/LocaleProbe.xcresult" \
+            test > "$work/test.log" 2>&1 || { tail -n 100 "$work/test.log"; exit 1; }
+          grep -F 'testLanguageAndRegionReachTheAppIndependently' "$work/test.log"
+          xcrun xcresulttool get test-results summary --path "$work/LocaleProbe.xcresult" > summary.json
+          python3 - <<'PY'
+          import json
+          s = json.load(open("summary.json"))
+          assert (s["passedTests"], s["failedTests"], s["skippedTests"]) == (1, 0, 0), s
+          PY
+          echo IOS_XCUITEST_LANGUAGE_REGION_LAUNCH_ARGS_QA_OK
+
