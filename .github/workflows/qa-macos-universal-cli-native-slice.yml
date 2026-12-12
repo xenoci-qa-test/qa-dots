@@ -1,0 +1,57 @@
+
+name: "QA: macOS universal CLI selects its native slice"
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-universal-cli-native-slice' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Build and verify both slices without Rosetta
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          out="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/arch.c" <<'C'
+          #include <stdio.h>
+          int main(void) {
+          #if defined(__arm64__)
+              puts("arm64");
+          #elif defined(__x86_64__)
+              puts("x86_64");
+          #else
+          #error Unsupported architecture
+          #endif
+              return 0;
+          }
+          C
+          for arch in arm64 x86_64; do
+            xcrun clang -arch "$arch" "$tmp/arch.c" -o "$tmp/$arch"
+          done
+          xcrun lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$tmp/cli"
+          xcrun lipo -verify_arch arm64 x86_64 "$tmp/cli"
+          xcrun lipo -archs "$tmp/cli" | tee "$out/slices.txt"
+          host="$(uname -m)"
+          actual="$("$tmp/cli")"
+          xcrun lipo -thin "$host" "$tmp/cli" -output "$tmp/native"
+          chmod u+x "$tmp/native"
+          thin="$("$tmp/native")"
+          printf 'host=%s universal=%s extracted=%s\n' "$host" "$actual" "$thin" | tee "$out/native.txt"
+          test "$actual" = "$host"
+          test "$thin" = "$host"
+          echo MACOS_UNIVERSAL_CLI_NATIVE_SLICE_QA_OK
+      - name: Save architecture evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-universal-cli-native-slice
+          path: evidence/
+          retention-days: 3
+
