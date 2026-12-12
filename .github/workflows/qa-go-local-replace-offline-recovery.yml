@@ -1,0 +1,73 @@
+
+name: QA Go local replace offline recovery
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-go-local-replace-offline-recovery' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Diagnose a missing replacement and verify offline recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off
+          command -v go || { echo 'go is not installed on this runner' >&2; exit 5; }
+          cat > go.mod <<'MOD'
+          module example.invalid/qa-app
+          go 1.18
+          require example.invalid/qa-label v0.0.0
+          replace example.invalid/qa-label => "./한글 모듈"
+          MOD
+          cat > main.go <<'GO'
+          package main
+
+          import (
+              "fmt"
+              "example.invalid/qa-label"
+          )
+
+          func main() { fmt.Println(label.Value()) }
+          GO
+          cat > main_test.go <<'GO'
+          package main
+
+          import (
+              "testing"
+              "example.invalid/qa-label"
+          )
+
+          func TestOfflineLabel(t *testing.T) {
+              if got := label.Value(); got != "오프라인 🧪" {
+                  t.Fatalf("unexpected label: %q", got)
+              }
+          }
+          GO
+          rc=0
+          go test ./... > missing.log 2>&1 || rc=$?
+          test "$rc" -ne 0
+          grep -F '한글 모듈' missing.log
+          grep -Ei 'replacement directory|reading .*go.mod|no such file' missing.log
+          mkdir '한글 모듈'
+          cat > '한글 모듈/go.mod' <<'MOD'
+          module example.invalid/qa-label
+          go 1.18
+          MOD
+          cat > '한글 모듈/label.go' <<'GO'
+          package label
+
+          func Value() string { return "오프라인 🧪" }
+          GO
+          go test -count=1 -v ./... | tee test.log
+          grep -F -- '--- PASS: TestOfflineLabel' test.log
+          go build -o qa-label .
+          test "$(./qa-label)" = '오프라인 🧪'
+          echo GO_LOCAL_REPLACE_OFFLINE_RECOVERY_QA_OK
+
