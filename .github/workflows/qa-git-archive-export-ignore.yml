@@ -1,3 +1,40 @@
 
-{"name":"QA Dots Git archive export-ignore and local file scope","on":{"pull_request":{"types":["opened"]}},"permissions":{"contents":"read"},"jobs":{"verify":{"if":"github.head_ref == 'dots-qa-git-archive-export-ignore' && github.event.pull_request.head.repo.full_name == github.repository","runs-on":"xenoci-macos-latest","timeout-minutes":3,"steps":[{"shell":"bash","run":"set -euo pipefail\ne=\"$PWD/evidence\"\nmkdir -p \"$e\"\ncd \"$(mktemp -d)\"\ngit init -q\ngit config --local user.name 'QA Fixture'\ngit config --local user.email 'qa@example.invalid'\ngit config --local commit.gpgSign false\nprintf '%s\\n' 'scratch.txt' > .gitignore\nprintf '%s\\n' 'qa-dev-only.txt export-ignore' > .gitattributes\nprintf 'qa-build-input\\n' > build-input.txt\nprintf 'qa-synthetic-development-content\\n' > qa-dev-only.txt\nprintf 'qa-ignored-local-content\\n' > scratch.txt\ngit add .gitignore .gitattributes build-input.txt qa-dev-only.txt\ngit -c core.hooksPath=/dev/null commit -qm fixture\nprintf 'qa-untracked-local-content\\n' > untracked.txt\ngit ls-files --error-unmatch qa-dev-only.txt >/dev/null\ngit archive --format=tar -o fixture.tar HEAD\npython3 - \"$e\" <<'PY' | tee \"$e/archive-list.json\"\nimport json, tarfile\nwith tarfile.open(\"fixture.tar\",\"r:\") as t:\n    names=set(t.getnames())\n    assert \"build-input.txt\" in names\n    assert not names.intersection({\"qa-dev-only.txt\",\"scratch.txt\",\"untracked.txt\"}), names\n    assert t.extractfile(\"build-input.txt\").read()==b\"qa-build-input\\n\"\n    print(json.dumps({\"entries\":sorted(names),\"tracked_export_ignore_excluded\":True,\"local_files_excluded\":True}))\nPY\n"},{"if":"always()","uses":"actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f","with":{"name":"git-archive-export-ignore","path":"evidence/","retention-days":3}}]}}}
+name: QA git archive respects export rules
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-git-archive-export-ignore' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify tracked fixtures are not exported
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir "$tmp/repo" "$tmp/export"
+          cd "$tmp/repo"
+          git init -q
+          git config user.name QA
+          git config user.email qa@example.invalid
+          mkdir docs internal
+          printf 'docs preview\n' > 'docs/사용 안내.txt'
+          printf 'fixture only\n' > internal/test-data.txt
+          printf 'internal export-ignore\n.gitattributes export-ignore\n' > .gitattributes
+          git add .
+          git commit -qm 'package sources'
+          git cat-file -e HEAD:internal/test-data.txt
+          git archive --format=tar HEAD > "$tmp/source.tar"
+          tar -tf "$tmp/source.tar" | tee "$tmp/entries.txt"
+          tar -xf "$tmp/source.tar" -C "$tmp/export"
+          test ! -e "$tmp/export/internal"
+          test ! -e "$tmp/export/.gitattributes"
+          cmp 'docs/사용 안내.txt' "$tmp/export/docs/사용 안내.txt"
+          echo GIT_ARCHIVE_EXPORT_IGNORE_QA_OK
 
