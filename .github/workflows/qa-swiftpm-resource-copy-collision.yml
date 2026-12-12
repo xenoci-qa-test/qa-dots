@@ -1,0 +1,59 @@
+
+name: QA SwiftPM resource directory collision
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  resources:
+    if: github.head_ref == 'dots-qa-swiftpm-resource-copy-collision' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare processed and copied resource trees
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          cd "$root"
+          mkdir -p Sources/Demo/Fixtures/{A,B}
+          printf '%s' '첫 번째' > Sources/Demo/Fixtures/A/message.txt
+          printf '%s' '두 번째' > Sources/Demo/Fixtures/B/message.txt
+          cat > Package.swift <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(
+            name: "Demo",
+            targets: [.executableTarget(name: "Demo", resources: [.process("Fixtures")])]
+          )
+          SWIFT
+          cat > Sources/Demo/main.swift <<'SWIFT'
+          import Foundation
+          for folder in ["A", "B"] {
+            guard let url = Bundle.module.url(forResource: "message", withExtension: "txt",
+                                             subdirectory: "Fixtures/" + folder) else {
+              fatalError("Missing fixture in " + folder)
+            }
+            print(try String(contentsOf: url, encoding: .utf8))
+          }
+          SWIFT
+          set +e
+          swift build --scratch-path "$root/build-process" > process.log 2>&1
+          rc=$?
+          set -e
+          printf 'process_exit=%s\n' "$rc"
+          cat process.log
+          test "$rc" -ne 0
+          grep -Ei 'multiple resources|duplicate' process.log | grep -F 'message.txt'
+          sed 's/\.process("Fixtures")/.copy("Fixtures")/' Package.swift > Copy.swift.tmp
+          mv Copy.swift.tmp Package.swift
+          swift build --scratch-path "$root/build-copy"
+          bin="$(swift build --scratch-path "$root/build-copy" --show-bin-path)"
+          "$bin/Demo" > actual.txt
+          printf '%s\n' '첫 번째' '두 번째' > expected.txt
+          cmp expected.txt actual.txt
+          cat actual.txt
+          echo SWIFTPM_RESOURCE_COPY_COLLISION_QA_OK
+
