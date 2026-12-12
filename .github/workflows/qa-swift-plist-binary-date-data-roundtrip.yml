@@ -1,0 +1,55 @@
+
+name: QA Swift binary plist type round trip
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-plist-binary-date-data-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Round trip a typed settings file in binary and XML formats
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > roundtrip.swift <<'SWIFT'
+          import Foundation
+
+          struct Settings: Codable, Equatable {
+              let title: String
+              let timestamp: Date
+              let payload: Data
+              let enabled: Bool
+          }
+
+          let original = Settings(
+              title: "설정 🎛️",
+              timestamp: Date(timeIntervalSince1970: 1_735_689_600),
+              payload: Data([0x00, 0x7f, 0x80, 0xff]),
+              enabled: false
+          )
+          let encoder = PropertyListEncoder()
+          let decoder = PropertyListDecoder()
+          for (name, format) in [("binary", PropertyListSerialization.PropertyListFormat.binary), ("xml", .xml)] {
+              encoder.outputFormat = format
+              let url = URL(fileURLWithPath: name + ".plist")
+              try encoder.encode(original).write(to: url)
+              let bytes = try Data(contentsOf: url)
+              var detected = PropertyListSerialization.PropertyListFormat.openStep
+              _ = try PropertyListSerialization.propertyList(from: bytes, options: [], format: &detected)
+              precondition(detected == format, "wrong file format: " + name)
+              let recovered = try decoder.decode(Settings.self, from: bytes)
+              precondition(recovered == original, "typed values changed: " + name)
+              print(name + ": title, date, 4 payload bytes and false preserved")
+          }
+          SWIFT
+          xcrun swiftc roundtrip.swift -o roundtrip
+          ./roundtrip
+          echo SWIFT_PLIST_BINARY_DATE_DATA_ROUNDTRIP_QA_OK
+
