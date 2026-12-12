@@ -1,0 +1,56 @@
+
+name: "QA: Swift Calendar distinguishes two 01:30 slots"
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-swift-calendar-repeated-hour' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: "Verify duplicate local time maps to distinct UTC instants"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/check.swift" <<'SWIFT'
+          import Foundation
+
+          func require(_ ok: Bool, _ message: String) {
+              if !ok {
+                  FileHandle.standardError.write(Data((message + "\n").utf8))
+                  exit(1)
+              }
+          }
+          var cal = Calendar(identifier: .gregorian)
+          guard let tz = TimeZone(identifier: "America/Los_Angeles") else { fatalError("missing timezone") }
+          cal.timeZone = tz
+          let midnight = cal.date(from: DateComponents(year: 2025, month: 11, day: 2))!
+          let clock = DateComponents(hour: 1, minute: 30, second: 0)
+          guard let first = cal.nextDate(after: midnight, matching: clock, matchingPolicy: .strict, repeatedTimePolicy: .first),
+                let last = cal.nextDate(after: midnight, matching: clock, matchingPolicy: .strict, repeatedTimePolicy: .last) else {
+              fatalError("repeated slot missing")
+          }
+          let iso = ISO8601DateFormatter()
+          print("earlier=\(iso.string(from: first)) offset=\(tz.secondsFromGMT(for: first))")
+          print("later=\(iso.string(from: last)) offset=\(tz.secondsFromGMT(for: last))")
+          require(cal.isDate(first, inSameDayAs: midnight) && cal.isDate(last, inSameDayAs: midnight), "wrong local date")
+          require(iso.string(from: first) == "2025-11-02T08:30:00Z", "earlier occurrence must use UTC-07")
+          require(iso.string(from: last) == "2025-11-02T09:30:00Z", "later occurrence must use UTC-08")
+          require(last.timeIntervalSince(first) == 3600, "occurrences must be separated by one hour")
+          print("MACOS_SWIFT_CALENDAR_REPEATED_HOUR_QA_OK")
+          SWIFT
+          swift "$tmp/check.swift" 2>&1 | tee evidence/calendar.log
+      - name: "Save calendar evidence"
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-swift-calendar-repeated-hour
+          path: evidence/
+          retention-days: 3
+
