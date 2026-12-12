@@ -1,0 +1,44 @@
+
+name: QA Clang missing symbol recovery
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-clang-macos-link-missing-symbol-recovery' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare missing symbol diagnostics with the repaired build
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > main.c <<'C'
+          #include <stdio.h>
+
+          int qa_report_total(void);
+
+          int main(void) {
+              int total = qa_report_total();
+              printf("total=%d\n", total);
+              return total == 42 ? 0 : 1;
+          }
+          C
+          printf '%s\n' 'int qa_report_total(void) { return 42; }' > report.c
+          xcrun clang -Wall -Wextra -Werror -c main.c -o main.o
+          xcrun clang -Wall -Wextra -Werror -c report.c -o report.o
+          if xcrun clang main.o -o missing > rejected.log 2>&1; then
+            echo "Expected link failure"
+            exit 1
+          fi
+          grep -F '_qa_report_total' rejected.log
+          test ! -e missing
+          xcrun clang main.o report.o -o repaired
+          test "$(./repaired)" = 'total=42'
+          echo CLANG_MACOS_LINK_MISSING_SYMBOL_RECOVERY_QA_OK
+
