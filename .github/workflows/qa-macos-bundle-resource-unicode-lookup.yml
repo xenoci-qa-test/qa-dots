@@ -1,0 +1,71 @@
+
+name: QA macOS bundle resource Unicode lookup
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-bundle-resource-unicode-lookup' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare NFC and NFD Bundle lookups
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          mkdir -p Probe.app/Contents/{MacOS,Resources}
+          /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string dev.xenoci.qa.unicodeprobe' -c 'Add :CFBundleExecutable string Probe' -c 'Add :CFBundlePackageType string APPL' Probe.app/Contents/Info.plist
+          cat > Probe.swift <<'SWIFT'
+          import Foundation
+
+          func scalars(_ value: String) -> String {
+              value.unicodeScalars.map { String($0.value, radix: 16) }.joined(separator: "+")
+          }
+
+          let bundle = Bundle.main
+          precondition(bundle.bundleIdentifier == "dev.xenoci.qa.unicodeprobe")
+          let resources = bundle.resourceURL!
+          let asciiURL = bundle.url(forResource: "baseline", withExtension: "txt")!
+          let ascii = try String(contentsOf: asciiURL, encoding: .utf8)
+          precondition(ascii == "baseline")
+          let cases = [("nfc", "한글 표본 A"), ("nfd", "한글 표본 B")]
+          let diskNames = try FileManager.default.contentsOfDirectory(atPath: resources.path)
+          for (stored, base) in cases {
+              let nfc = base.precomposedStringWithCanonicalMapping
+              let nfd = base.decomposedStringWithCanonicalMapping
+              precondition(Array(nfc.utf8) != Array(nfd.utf8))
+              let directoryEntry = diskNames.filter { $0 == base + ".txt" }
+              precondition(directoryEntry.count == 1)
+              print("disk stored=\(stored) scalars=\(scalars(directoryEntry[0]))")
+              for (query, name) in [("nfc", nfc), ("nfd", nfd)] {
+                  let directURL = resources.appendingPathComponent(name).appendingPathExtension("txt")
+                  let direct = try String(contentsOf: directURL, encoding: .utf8)
+                  precondition(direct == stored)
+                  let found = bundle.url(forResource: name, withExtension: "txt")
+                  if let found = found {
+                      let actual = try String(contentsOf: found, encoding: .utf8)
+                      precondition(actual == stored)
+                  }
+                  print("lookup stored=\(stored) query=\(query) bundle=\(found == nil ? "miss" : "hit") direct=hit scalars=\(scalars(name))")
+              }
+          }
+          print("MACOS_BUNDLE_RESOURCE_UNICODE_LOOKUP_QA_OK")
+          SWIFT
+          python3 - <<'PY'
+          import pathlib
+          import unicodedata
+
+          directory = pathlib.Path("Probe.app/Contents/Resources")
+          (directory / "baseline.txt").write_bytes(b"baseline")
+          for form, base in (("NFC", "한글 표본 A"), ("NFD", "한글 표본 B")):
+              name = unicodedata.normalize(form, base) + ".txt"
+              (directory / name).write_bytes(form.lower().encode("ascii"))
+          PY
+          xcrun swiftc Probe.swift -o Probe.app/Contents/MacOS/Probe
+          ./Probe.app/Contents/MacOS/Probe
+
