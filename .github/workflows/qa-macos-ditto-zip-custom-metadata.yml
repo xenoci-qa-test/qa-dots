@@ -1,0 +1,51 @@
+
+name: "QA macOS ZIP custom metadata"
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-ditto-zip-custom-metadata' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: Compare custom metadata in two exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          out="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/source" "$tmp/with" "$tmp/without"
+          file="$tmp/source/한글.txt"
+          attr=com.example.qa.note
+          printf 'document payload\n' > "$file"
+          xattr -w "$attr" 'fixture-2026' "$file"
+          ditto -c -k --sequesterRsrc --keepParent "$tmp/source" "$tmp/with.zip"
+          ditto -c -k --norsrc --keepParent "$tmp/source" "$tmp/without.zip"
+          ditto -x -k "$tmp/with.zip" "$tmp/with"
+          ditto -x -k "$tmp/without.zip" "$tmp/without"
+          kept="$tmp/with/source/한글.txt"
+          plain="$tmp/without/source/한글.txt"
+          cmp "$file" "$kept"
+          cmp "$file" "$plain"
+          value="$(xattr -p "$attr" "$kept")"
+          test "$value" = fixture-2026
+          xattr "$plain" > "$out/plain-attributes.txt"
+          if grep -Fxq "$attr" "$out/plain-attributes.txt"; then
+            echo 'unexpected custom metadata in the plain archive' >&2
+            exit 1
+          fi
+          printf 'payload=identical preserved=%s plain_custom_attribute=absent\n' "$value" | tee "$out/summary.txt"
+          echo MACOS_DITTO_ZIP_CUSTOM_METADATA_QA_OK
+      - name: Save comparison
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-ditto-zip-custom-metadata
+          path: evidence/
+          retention-days: 3
+
