@@ -1,0 +1,62 @@
+
+name: QA Python CSV duplicate header diagnostic
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-python-csv-duplicate-header-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reject duplicate Unicode headers before emitting JSON
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > csv_report.py <<'PY'
+          import csv
+          import json
+          import sys
+          import unicodedata
+
+          with open(sys.argv[1], encoding="utf-8-sig", newline="") as source:
+              reader = csv.DictReader(source)
+              seen = set()
+              for index, name in enumerate(reader.fieldnames or [], start=1):
+                  canonical = unicodedata.normalize("NFC", name)
+                  if canonical in seen:
+                      print(f"중복 헤더 {index}열: {canonical}", file=sys.stderr)
+                      raise SystemExit(4)
+                  seen.add(canonical)
+              rows = list(reader)
+          print(json.dumps(rows, ensure_ascii=False))
+          PY
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import unicodedata
+          from pathlib import Path
+
+          valid = Path("정상 표.csv")
+          bad = Path("중복 표.csv")
+          valid.write_bytes("이름,점수\r\n보라,42\r\n".encode("utf-8-sig"))
+          nfd = unicodedata.normalize("NFD", "이름")
+          bad.write_bytes(f"이름,{nfd}\r\n보라,덮어쓴 값\r\n".encode("utf-8-sig"))
+
+          def run(path):
+              return subprocess.run(["python3", "csv_report.py", str(path)], capture_output=True)
+
+          p = run(valid)
+          assert p.returncode == 0 and p.stderr == b"", p
+          assert json.loads(p.stdout) == [{"이름": "보라", "점수": "42"}], p
+          p = run(bad)
+          assert p.returncode == 4 and p.stdout == b"", p
+          assert p.stderr.decode("utf-8") == "중복 헤더 2열: 이름\n", p
+          PY
+          echo PYTHON_CSV_DUPLICATE_HEADER_DIAGNOSTIC_QA_OK
+
