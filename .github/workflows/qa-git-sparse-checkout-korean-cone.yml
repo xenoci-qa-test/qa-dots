@@ -1,0 +1,42 @@
+
+name: QA Git sparse checkout Korean cone
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-git-sparse-checkout-korean-cone' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Narrow and restore a checkout without changing commits
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          git init -q
+          git config user.name 'QA Fixture'
+          git config user.email 'qa@example.invalid'
+          git config core.hooksPath /dev/null
+          mkdir -p '앱 소스/모듈' '다른 앱'
+          printf '%s\n' 'root' > README
+          printf '%s\n' '필요한 리소스' > '앱 소스/모듈/input.txt'
+          printf '%s\n' '제외할 리소스' > '다른 앱/input.txt'
+          git add .
+          git commit -qm fixture
+          head="$(git rev-parse HEAD)"
+          git sparse-checkout set --cone '앱 소스'
+          test "$(cat '앱 소스/모듈/input.txt')" = '필요한 리소스'
+          test -f README
+          test ! -e '다른 앱/input.txt'
+          test "$(git rev-parse HEAD)" = "$head"
+          git sparse-checkout disable
+          test "$(cat '다른 앱/input.txt')" = '제외할 리소스'
+          test "$(git rev-parse HEAD)" = "$head"
+          test -z "$(git status --porcelain)"
+          echo GIT_SPARSE_CHECKOUT_KOREAN_CONE_QA_OK
+
