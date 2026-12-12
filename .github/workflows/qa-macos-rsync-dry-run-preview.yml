@@ -1,0 +1,41 @@
+
+name: QA rsync preview leaves destination unchanged
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-rsync-dry-run-preview' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare dry run with a real copy in a temporary directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir "$tmp/source" "$tmp/dest"
+          printf 'new contents\n' > "$tmp/source/update.txt"
+          printf 'old\n' > "$tmp/dest/update.txt"
+          printf 'new file\n' > "$tmp/source/new.txt"
+          printf 'keep me\n' > "$tmp/dest/local.txt"
+          cp "$tmp/dest/update.txt" "$tmp/original"
+          rsync -rcni "$tmp/source/" "$tmp/dest/" > "$tmp/preview.log"
+          cat "$tmp/preview.log"
+          grep -Eq ' update\.txt$' "$tmp/preview.log"
+          grep -Eq ' new\.txt$' "$tmp/preview.log"
+          cmp "$tmp/original" "$tmp/dest/update.txt"
+          test ! -e "$tmp/dest/new.txt"
+          rsync -rci "$tmp/source/" "$tmp/dest/" > "$tmp/actual.log"
+          cat "$tmp/actual.log"
+          grep -Eq ' update\.txt$' "$tmp/actual.log"
+          grep -Eq ' new\.txt$' "$tmp/actual.log"
+          cmp "$tmp/source/update.txt" "$tmp/dest/update.txt"
+          cmp "$tmp/source/new.txt" "$tmp/dest/new.txt"
+          test "$(cat "$tmp/dest/local.txt")" = 'keep me'
+          echo MACOS_RSYNC_DRY_RUN_PREVIEW_QA_OK
+
