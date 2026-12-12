@@ -1,0 +1,46 @@
+
+name: QA Swift CLI UTF-8 file diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-cli-utf8-bom-invalid-byte' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Normalize a BOM and reject invalid UTF-8 without partial output
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > read.swift <<'SWIFT'
+          import Foundation
+
+          var data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+          let bom: [UInt8] = [0xef, 0xbb, 0xbf]
+          if data.starts(with: bom) { data.removeFirst(bom.count) }
+          guard let text = String(data: data, encoding: .utf8) else {
+              FileHandle.standardError.write(Data("잘못된 UTF-8\n".utf8))
+              exit(4)
+          }
+          FileHandle.standardOutput.write(Data(text.utf8))
+          SWIFT
+          xcrun swiftc read.swift -o read-cli
+          printf '%s\n' '한글 메모 🎛️' > expected.txt
+          { printf '\357\273\277'; cat expected.txt; } > 'BOM 입력.txt'
+          ./read-cli 'BOM 입력.txt' > actual.txt 2> valid.err
+          cmp expected.txt actual.txt
+          test ! -s valid.err
+          { cat expected.txt; printf '\377'; } > '잘못된 입력.txt'
+          rc=0
+          ./read-cli '잘못된 입력.txt' > invalid.out 2> invalid.err || rc=$?
+          test "$rc" -eq 4
+          test ! -s invalid.out
+          grep -Fx '잘못된 UTF-8' invalid.err
+          echo SWIFT_CLI_UTF8_BOM_INVALID_BYTE_QA_OK
+
