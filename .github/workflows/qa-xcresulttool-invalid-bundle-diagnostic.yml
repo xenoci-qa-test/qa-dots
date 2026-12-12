@@ -1,0 +1,36 @@
+
+name: QA xcresulttool invalid bundle diagnostic
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-xcresulttool-invalid-bundle-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Inspect result-reader errors before parsing JSON
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          mkdir '빈 결과.xcresult'
+          printf 'not an xcresult\n' > '일반 파일.xcresult'
+          probe() {
+            local label="$1" path="$2" rc=0
+            xcrun xcresulttool get test-results summary --path "$path" >"$label.out" 2>"$label.err" || rc=$?
+            printf '%s exit=%d stdout_bytes=%s\n' "$label" "$rc" "$(wc -c < "$label.out" | tr -d '[:space:]')"
+            cat "$label.err"
+            test "$rc" -ne 0
+            test ! -s "$label.out"
+            test -s "$label.err"
+          }
+          probe missing '없는 결과.xcresult'
+          probe empty '빈 결과.xcresult'
+          probe regular '일반 파일.xcresult'
+          echo XCRESULTTOOL_INVALID_BUNDLE_DIAGNOSTIC_QA_OK
+
