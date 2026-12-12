@@ -1,0 +1,45 @@
+
+name: QA Swift deep link query order and empty fields
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-deep-link-query-order' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Parse and rebuild a local Notes app URL fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/check.swift" <<'SWIFT'
+          import Foundation
+
+          let link = "qa-notes://open/note?tag=%ED%95%9C%EA%B8%80&tag=beta&draft&title=&q=A%2BB"
+          guard var parts = URLComponents(string: link), let items = parts.queryItems else {
+              fatalError("could not parse local deep-link fixture")
+          }
+          let expected = [
+              URLQueryItem(name: "tag", value: "한글"),
+              URLQueryItem(name: "tag", value: "beta"),
+              URLQueryItem(name: "draft", value: nil),
+              URLQueryItem(name: "title", value: ""),
+              URLQueryItem(name: "q", value: "A+B")
+          ]
+          precondition(parts.scheme == "qa-notes" && parts.host == "open" && parts.path == "/note")
+          precondition(items == expected, "query item order or value changed")
+          parts.queryItems = items
+          guard let rebuilt = parts.url, let reparsed = URLComponents(url: rebuilt, resolvingAgainstBaseURL: false) else {
+              fatalError("could not rebuild local deep-link fixture")
+          }
+          precondition(reparsed.queryItems == expected, "roundtrip changed query fields")
+          print("tag_count=2 draft_is_nil=true title_is_empty=true q=A+B")
+          print("SWIFT_DEEP_LINK_QUERY_ORDER_QA_OK")
+          SWIFT
+          swift "$tmp/check.swift"
+
