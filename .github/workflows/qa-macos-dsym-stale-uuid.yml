@@ -1,0 +1,45 @@
+
+name: QA macOS dSYM UUID matching
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  dsym:
+    if: github.head_ref == 'dots-qa-macos-dsym-stale-uuid' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare matching and stale dSYMs
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          cd "$root"
+          mkdir old new
+          printf '#include <stdio.h>\nint main(void) { puts("old build"); }\n' > main.c
+          xcrun clang -g -c main.c -o old/main.o
+          xcrun clang old/main.o -o old/Demo
+          xcrun dsymutil old/Demo -o old/Demo.dSYM
+          printf '#include <stdio.h>\nint main(void) { puts("new build with changed bytes"); }\n' > main.c
+          xcrun clang -g -c main.c -o new/main.o
+          xcrun clang new/main.o -o new/Demo
+          xcrun dsymutil new/Demo -o new/Demo.dSYM
+          uuid() {
+            xcrun dwarfdump --uuid "$1" | awk '/^UUID:/ {print $2, $3}'
+          }
+          old_binary="$(uuid old/Demo)"
+          old_symbols="$(uuid old/Demo.dSYM)"
+          new_binary="$(uuid new/Demo)"
+          new_symbols="$(uuid new/Demo.dSYM)"
+          printf 'old_binary=%s\nold_symbols=%s\nnew_binary=%s\nnew_symbols=%s\n' \
+            "$old_binary" "$old_symbols" "$new_binary" "$new_symbols"
+          test -n "$old_binary"
+          test -n "$new_binary"
+          test "$old_binary" = "$old_symbols"
+          test "$new_binary" = "$new_symbols"
+          test "$new_binary" != "$old_symbols"
+          echo MACOS_DSYM_STALE_UUID_QA_OK
+
