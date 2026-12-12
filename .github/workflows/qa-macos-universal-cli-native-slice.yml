@@ -2,7 +2,7 @@
 name: "QA: macOS universal CLI selects its native slice"
 on:
   pull_request:
-    types: [opened]
+    types: [opened, synchronize]
 permissions:
   contents: read
 jobs:
@@ -36,8 +36,9 @@ jobs:
             xcrun clang -arch "$arch" "$tmp/arch.c" -o "$tmp/$arch"
           done
           xcrun lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$tmp/cli"
-          xcrun lipo -verify_arch arm64 x86_64 "$tmp/cli"
           xcrun lipo -archs "$tmp/cli" | tee "$out/slices.txt"
+          tr ' ' '\n' < "$out/slices.txt" | sed '/^$/d' | LC_ALL=C sort > "$out/slices-sorted.txt"
+          printf 'arm64\nx86_64\n' | cmp - "$out/slices-sorted.txt"
           host="$(uname -m)"
           actual="$("$tmp/cli")"
           xcrun lipo -thin "$host" "$tmp/cli" -output "$tmp/native"
