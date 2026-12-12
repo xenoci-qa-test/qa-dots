@@ -1,0 +1,65 @@
+
+name: QA macOS localization fallback
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-localization-development-fallback' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare Korean resources, development language and missing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          app="$work/LocaleFixture.app"
+          mkdir -p "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/ko.lproj"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>dev.xenoci.qa.locale-fixture</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+          </dict>
+          </plist>
+          PLIST
+          printf '%s\n' '"title" = "Reports";' '"detail" = "Default detail";' > "$app/Contents/Resources/en.lproj/Localizable.strings"
+          printf '%s\n' '"title" = "보고서";' > "$app/Contents/Resources/ko.lproj/Localizable.strings"
+          cat > check.swift <<'SWIFT'
+          import Foundation
+
+          let app = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+          guard let root = Bundle(url: app),
+                let resources = root.resourceURL,
+                let development = root.developmentLocalization else {
+              fatalError("cannot read development language")
+          }
+          precondition(development == "en")
+          func strings(_ language: String) -> Bundle {
+              guard let bundle = Bundle(url: resources.appendingPathComponent(language + ".lproj", isDirectory: true)) else {
+                  fatalError("missing fixture language: " + language)
+              }
+              return bundle
+          }
+          let korean = strings("ko")
+          let english = strings(development)
+          let sentinel = "__qa_missing__"
+          func lookup(_ key: String) -> String {
+              let value = korean.localizedString(forKey: key, value: sentinel, table: nil)
+              return value == sentinel ? english.localizedString(forKey: key, value: key, table: nil) : value
+          }
+          precondition(lookup("title") == "보고서")
+          precondition(lookup("detail") == "Default detail")
+          precondition(lookup("missing_key") == "missing_key")
+          print("MACOS_LOCALIZATION_DEVELOPMENT_FALLBACK_QA_OK")
+          SWIFT
+          xcrun swiftc check.swift -o check
+          ./check "$app"
+
