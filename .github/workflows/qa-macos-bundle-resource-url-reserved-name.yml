@@ -1,0 +1,56 @@
+
+name: QA macOS bundle resource URL
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-bundle-resource-url-reserved-name' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Resolve a resource with Korean and reserved URL characters
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          app="$work/QA 문서.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>dev.xenoci.qa.resource-url</string>
+            <key>CFBundleExecutable</key><string>probe</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+          </dict>
+          </plist>
+          PLIST
+          printf '%s\n' '번들 원본 🎛️' > "$app/Contents/Resources/한글 #100%.txt"
+          printf '%s\n' '다른 파일' > "$app/Contents/Resources/한글 %23100%25.txt"
+          cat > probe.swift <<'SWIFT'
+          import Foundation
+
+          let name = "한글 #100%"
+          guard let url = Bundle.main.url(forResource: name, withExtension: "txt") else {
+              fatalError("bundle resource not found")
+          }
+          precondition(url.isFileURL)
+          precondition(url.lastPathComponent == name + ".txt")
+          precondition(url.fragment == nil)
+          guard let reopened = URL(string: url.absoluteString) else {
+              fatalError("resource URL did not round trip")
+          }
+          let bytes = try Data(contentsOf: reopened)
+          precondition(bytes == Data("번들 원본 🎛️\n".utf8))
+          print("MACOS_BUNDLE_RESOURCE_URL_RESERVED_NAME_QA_OK")
+          SWIFT
+          xcrun swiftc probe.swift -o "$app/Contents/MacOS/probe"
+          mkdir "$work/unrelated"
+          cd "$work/unrelated"
+          "$app/Contents/MacOS/probe"
+
