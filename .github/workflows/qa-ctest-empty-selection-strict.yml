@@ -1,0 +1,38 @@
+
+name: QA CTest empty selection strict mode
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-ctest-empty-selection-strict' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Distinguish an empty filter from a passing test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.20)
+          project(QA NONE)
+          enable_testing()
+          add_test(NAME actual_smoke COMMAND ${CMAKE_COMMAND} -E echo "actual smoke ran")
+          CMAKE
+          cmake -S . -B build
+          ctest --test-dir build -R '^typo_smoke$' --no-tests=ignore > empty.log 2>&1
+          grep -F 'No tests were found' empty.log
+          rc=0
+          ctest --test-dir build -R '^typo_smoke$' --no-tests=error > strict.log 2>&1 || rc=$?
+          test "$rc" -ne 0
+          printf 'empty strict exit=%s\n' "$rc"
+          grep -F 'No tests were found' strict.log
+          ctest --test-dir build -R '^actual_smoke$' --no-tests=error -V > selected.log 2>&1
+          grep -F '100% tests passed, 0 tests failed out of 1' selected.log
+          echo CTEST_EMPTY_SELECTION_STRICT_QA_OK
+
