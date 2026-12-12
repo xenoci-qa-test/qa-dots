@@ -1,0 +1,59 @@
+
+name: QA artifact upload path diagnostic
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-actions-artifact-missing-path-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Prepare separate empty and populated directories
+        id: setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/qa-artifact.XXXXXX")"
+          mkdir "$tmp/empty" "$tmp/output"
+          printf '테스트 결과\n' > "$tmp/output/report.txt"
+          printf 'dir=%s\n' "$tmp" >> "$GITHUB_OUTPUT"
+      - name: Reject an empty artifact path explicitly
+        id: missing
+        continue-on-error: true
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-artifact-should-not-exist
+          path: ${{ steps.setup.outputs.dir }}/empty/*.txt
+          if-no-files-found: error
+      - name: Upload the corrected path
+        id: present
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-corrected-path-evidence
+          path: ${{ steps.setup.outputs.dir }}/output/report.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: Verify failed and successful upload outcomes
+        shell: bash
+        env:
+          MISSING: ${{ steps.missing.outcome }}
+          PRESENT: ${{ steps.present.outcome }}
+        run: |
+          set -euo pipefail
+          printf 'missing=%s corrected=%s\n' "$MISSING" "$PRESENT"
+          test "$MISSING" = failure
+          test "$PRESENT" = success
+          echo ACTIONS_ARTIFACT_MISSING_PATH_DIAGNOSTIC_QA_OK
+      - name: Clean up fixture
+        if: always()
+        shell: bash
+        env:
+          QA_DIR: ${{ steps.setup.outputs.dir }}
+        run: |
+          case "$QA_DIR" in
+            "$RUNNER_TEMP"/qa-artifact.*) rm -rf -- "$QA_DIR" ;;
+          esac
+
