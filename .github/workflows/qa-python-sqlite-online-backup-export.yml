@@ -1,0 +1,49 @@
+
+name: QA SQLite online backup exports committed WAL data
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-python-sqlite-online-backup-export' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Export and reopen a synthetic Notes database
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          python3 - "$tmp" <<'PY'
+          from contextlib import closing
+          from pathlib import Path
+          import sqlite3
+          import sys
+
+          root = Path(sys.argv[1])
+          original = root / "notes.sqlite"
+          export = root / "export.sqlite"
+          before = ("한글 메모 🧪", bytes([0, 127, 255]))
+          with closing(sqlite3.connect(original)) as source:
+              assert source.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+              source.execute("PRAGMA wal_autocheckpoint=0")
+              source.execute("CREATE TABLE notes(title TEXT, attachment BLOB)")
+              source.execute("INSERT INTO notes VALUES (?, ?)", before)
+              source.commit()
+              assert Path(str(original) + "-wal").stat().st_size > 32
+              with closing(sqlite3.connect(export)) as target:
+                  source.backup(target)
+                  target.execute("PRAGMA journal_mode=DELETE")
+              source.execute("INSERT INTO notes VALUES (?, ?)", ("백업 이후", b""))
+              source.commit()
+              with closing(sqlite3.connect(export)) as restored:
+                  assert restored.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                  assert restored.execute("SELECT title, attachment FROM notes").fetchall() == [before]
+              assert source.execute("SELECT count(*) FROM notes").fetchone() == (2,)
+              print("wal_snapshot_rows=1 source_rows=2 blob_bytes=3 integrity=ok")
+          print("PYTHON_SQLITE_ONLINE_BACKUP_EXPORT_QA_OK")
+          PY
+
