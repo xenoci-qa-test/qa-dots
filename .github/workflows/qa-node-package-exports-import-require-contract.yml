@@ -1,0 +1,55 @@
+
+name: QA Node package exports contract
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-node-package-exports-import-require-contract' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public entry points and private subpath diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          mkdir -p node_modules/qa-fixture
+          cat > node_modules/qa-fixture/package.json <<'JSON'
+          {
+            "name": "qa-fixture",
+            "exports": {
+              ".": {
+                "import": "./public.mjs",
+                "require": "./public.cjs"
+              }
+            }
+          }
+          JSON
+          printf '%s\n' 'export default "공개 ESM";' > node_modules/qa-fixture/public.mjs
+          printf '%s\n' 'module.exports = "공개 CommonJS";' > node_modules/qa-fixture/public.cjs
+          printf '%s\n' 'module.exports = "내부 파일";' > node_modules/qa-fixture/internal.cjs
+          cat > check.mjs <<'JS'
+          import assert from "node:assert/strict";
+          import { createRequire } from "node:module";
+          import { existsSync } from "node:fs";
+          import entry from "qa-fixture";
+
+          const require = createRequire(import.meta.url);
+          assert.equal(entry, "공개 ESM");
+          assert.equal(require("qa-fixture"), "공개 CommonJS");
+          assert.ok(existsSync(new URL("./node_modules/qa-fixture/internal.cjs", import.meta.url)));
+          assert.throws(() => require("qa-fixture/internal.cjs"), {
+            code: "ERR_PACKAGE_PATH_NOT_EXPORTED"
+          });
+          await assert.rejects(import("qa-fixture/internal.cjs"), {
+            code: "ERR_PACKAGE_PATH_NOT_EXPORTED"
+          });
+          console.log("NODE_PACKAGE_EXPORTS_IMPORT_REQUIRE_CONTRACT_QA_OK");
+          JS
+          node check.mjs
+
