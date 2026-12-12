@@ -1,0 +1,36 @@
+
+name: QA Ruby CSV BOM and multiline field
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-ruby-csv-bom-crlf-multiline' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read a UTF-8 BOM CSV with CRLF and quoted multiline notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > check.rb <<'RUBY'
+          require "csv"
+
+          path = "한글 보고서.csv"
+          bytes = "\uFEFFid,note\r\n1,\"첫째 줄\r\n둘째, 줄\"\r\n2,\"\"\r\n3,\r\n"
+          File.binwrite(path, bytes)
+          rows = CSV.read(path, headers: true, encoding: "bom|utf-8", row_sep: "\r\n")
+          raise "BOM leaked into header" unless rows.headers == ["id", "note"]
+          raise "row count changed" unless rows.size == 3
+          raise "multiline content changed" unless rows[0]["note"] == "첫째 줄\r\n둘째, 줄"
+          raise "empty was not preserved" unless rows[1]["note"] == ""
+          raise "missing was not preserved" unless rows[2]["note"].nil?
+          puts "RUBY_CSV_BOM_CRLF_MULTILINE_QA_OK"
+          RUBY
+          /usr/bin/ruby check.rb
+
