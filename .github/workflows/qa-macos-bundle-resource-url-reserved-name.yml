@@ -1,0 +1,83 @@
+
+name: QA macOS bundle resource URL
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-bundle-resource-url-reserved-name' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Resolve a resource with Korean and reserved URL characters
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          app="$work/QA 문서.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>dev.xenoci.qa.resource-url</string>
+            <key>CFBundleExecutable</key><string>probe</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+          </dict>
+          </plist>
+          PLIST
+          printf '%s\n' '번들 원본 🎛️' > "$app/Contents/Resources/한글 #100%.txt"
+          printf '%s\n' '다른 파일' > "$app/Contents/Resources/한글 %23100%25.txt"
+          printf '%s\n' 'plain' > "$app/Contents/Resources/plain.txt"
+          printf '%s\n' 'korean' > "$app/Contents/Resources/한글 공백.txt"
+          printf '%s\n' 'hash' > "$app/Contents/Resources/hash #.txt"
+          printf '%s\n' 'percent' > "$app/Contents/Resources/percent %.txt"
+          cat > probe.swift <<'SWIFT'
+          import Foundation
+
+          let appURL = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+          guard let bundle = Bundle(url: appURL), let base = bundle.resourceURL else {
+              fatalError("explicit bundle does not resolve Resources")
+          }
+          let mainMatches = Bundle.main.bundleURL.resolvingSymlinksInPath().path ==
+              appURL.resolvingSymlinksInPath().path
+          print("main bundle matches fixture: \(mainMatches)")
+          let fixtures = [
+              ("plain", "plain"),
+              ("한글 공백", "korean"),
+              ("hash #", "hash"),
+              ("percent %", "percent"),
+              ("한글 #100%", "번들 원본 🎛️"),
+              ("한글 %23100%25", "다른 파일")
+          ]
+          var misses: [String] = []
+          for (name, value) in fixtures {
+              let file = name + ".txt"
+              let expected = Data((value + "\n").utf8)
+              let direct = base.appendingPathComponent(file)
+              guard let reopened = URL(string: direct.absoluteString),
+                    reopened.fragment == nil,
+                    (try? Data(contentsOf: reopened)) == expected else {
+                  fatalError("file URL failed for " + name)
+              }
+              let found = bundle.url(forResource: name, withExtension: "txt")
+              let matched = found.flatMap { try? Data(contentsOf: $0) } == expected
+              print("lookup=\(matched) direct=true name=\(name)")
+              if !matched { misses.append(name) }
+          }
+          guard misses.isEmpty else {
+              let message = "Resource lookup mismatches: " + misses.joined(separator: ", ") + "\n"
+              FileHandle.standardError.write(Data(message.utf8))
+              exit(1)
+          }
+          print("MACOS_BUNDLE_RESOURCE_URL_RESERVED_NAME_QA_OK")
+          SWIFT
+          xcrun swiftc probe.swift -o "$app/Contents/MacOS/probe"
+          mkdir "$work/unrelated"
+          cd "$work/unrelated"
+          "$app/Contents/MacOS/probe" "$app"
+
