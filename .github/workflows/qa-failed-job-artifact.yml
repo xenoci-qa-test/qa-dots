@@ -1,0 +1,50 @@
+
+name: QA Dots diagnostics from intentionally failed job
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  produce:
+    if: github.head_ref == 'dots-qa-failed-job-artifact' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Write synthetic evidence and fail on purpose
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s\n' 'qa intentional failure: 진단 파일 보존 확인' > evidence/failure.txt
+          (cd evidence; shasum -a 256 failure.txt > failure.sha256)
+          printf '%s\n' 'Intentional QA exit 23; downstream job should still receive evidence.'
+          exit 23
+      - name: Upload diagnostics only on failure
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-intentional-failure-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 3
+  collect:
+    if: always() && needs.produce.result == 'failure'
+    needs: produce
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Download the preceding failed job's evidence
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: qa-intentional-failure-evidence
+          path: incoming
+      - name: Verify exact contents from the failed job
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd incoming
+          shasum -a 256 -c failure.sha256
+          printf '%s\n' 'qa intentional failure: 진단 파일 보존 확인' | cmp - failure.txt
+          printf '%s\n' 'Verified exact failure evidence from a failed producer job.'
+
