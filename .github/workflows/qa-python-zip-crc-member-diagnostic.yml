@@ -1,0 +1,54 @@
+
+name: QA ZIP CRC member diagnostic
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  zip-crc:
+    if: github.head_ref == 'dots-qa-python-zip-crc-member-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Distinguish a damaged member from an unreadable archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import struct
+          import tempfile
+          import zipfile
+
+          bad_name = "진단 결과/log.txt"
+          good_name = "summary.txt"
+          with tempfile.TemporaryDirectory() as root:
+              archive = pathlib.Path(root) / "evidence.zip"
+              with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as z:
+                  z.writestr(good_name, "build summary")
+                  z.writestr(bad_name, "QA diagnostic payload")
+              original = archive.read_bytes()
+              with zipfile.ZipFile(archive) as z:
+                  assert z.testzip() is None
+                  start = z.getinfo(bad_name).header_offset
+              assert original[start:start+4] == b"PK\x03\x04"
+              name_len, extra_len = struct.unpack_from("<HH", original, start + 26)
+              offset = start + 30 + name_len + extra_len
+              damaged = bytearray(original)
+              damaged[offset] ^= 1
+              archive.write_bytes(damaged)
+              with zipfile.ZipFile(archive) as z:
+                  assert z.namelist() == [good_name, bad_name]
+                  assert z.read(good_name) == b"build summary"
+                  assert z.testzip() == bad_name
+                  try:
+                      z.read(bad_name)
+                  except zipfile.BadZipFile as error:
+                      assert "Bad CRC-32" in str(error) and bad_name in str(error), str(error)
+                      print(error)
+                  else:
+                      raise AssertionError("Damaged ZIP member was read without a CRC error")
+              print("PYTHON_ZIP_CRC_MEMBER_DIAGNOSTIC_QA_OK")
+          PY
+
