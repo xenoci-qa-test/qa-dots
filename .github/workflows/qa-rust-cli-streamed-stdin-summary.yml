@@ -1,0 +1,59 @@
+
+name: QA Rust CLI streamed stdin summary
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-rust-cli-streamed-stdin-summary' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Count complete rows and reject partial reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > main.rs <<'RUST'
+          use std::io::{self, BufRead};
+          use std::process::ExitCode;
+
+          fn main() -> ExitCode {
+              let mut count = 0;
+              let mut last = String::new();
+              let reader = io::BufReader::with_capacity(2, io::stdin().lock());
+              for line in reader.lines() {
+                  match line {
+                      Ok(text) => {
+                          count += 1;
+                          last = text;
+                      }
+                      Err(_) => {
+                          eprintln!("입력 행 읽기 실패: {}", count + 1);
+                          return ExitCode::from(4);
+                      }
+                  }
+              }
+              println!("rows={} last={}", count, last);
+              ExitCode::SUCCESS
+          }
+          RUST
+          rustc main.rs -o row-count
+          python3 - <<'PY'
+          import subprocess
+
+          good = "첫 행\r\n둘째 📦\n마지막 🧪".encode()
+          p = subprocess.run(["./row-count"], input=good, capture_output=True)
+          assert p.returncode == 0 and p.stderr == b"", p
+          assert p.stdout == "rows=3 last=마지막 🧪\n".encode(), p
+          bad = "정상 행\r\n두번째 ".encode() + bytes([255])
+          p = subprocess.run(["./row-count"], input=bad, capture_output=True)
+          assert p.returncode == 4 and p.stdout == b"", p
+          assert p.stderr == "입력 행 읽기 실패: 2\n".encode(), p
+          PY
+          echo RUST_CLI_STREAMED_STDIN_SUMMARY_QA_OK
+
