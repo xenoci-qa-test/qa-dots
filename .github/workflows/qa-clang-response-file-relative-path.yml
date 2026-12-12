@@ -1,0 +1,42 @@
+
+name: QA Clang response file paths
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  response-file:
+    if: github.head_ref == 'dots-qa-clang-response-file-relative-path' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Compare invocation folders with one response file
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          mkdir -p "$root/project/공용 헤더" "$root/project/옵션" "$root/other"
+          printf '#define QA_VALUE "응답 파일 OK"\n' > "$root/project/공용 헤더/value.h"
+          cat > "$root/project/main.c" <<'C'
+          #include <stdio.h>
+          #include "value.h"
+          int main(void) { puts(QA_VALUE); return 0; }
+          C
+          printf '%s\n' '-I "공용 헤더" main.c -o result' > "$root/project/옵션/build.rsp"
+          rsp="$root/project/옵션/build.rsp"
+          set +e
+          (cd "$root/other" && xcrun clang "@$rsp") > "$root/wrong.stdout" 2> "$root/wrong.stderr"
+          bad=$?
+          set -e
+          printf 'other_cwd_exit=%s\n' "$bad"
+          test "$bad" -ne 0
+          test ! -e "$root/other/result"
+          grep -F 'main.c' "$root/wrong.stderr"
+          (cd "$root/project" && xcrun clang "@$rsp")
+          actual="$("$root/project/result")"
+          printf 'project_cwd_stdout=%s\n' "$actual"
+          test "$actual" = '응답 파일 OK'
+          echo CLANG_RESPONSE_FILE_RELATIVE_PATH_QA_OK
+
