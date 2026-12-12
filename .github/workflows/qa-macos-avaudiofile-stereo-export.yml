@@ -1,0 +1,57 @@
+
+name: QA macOS stereo WAV export
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-avaudiofile-stereo-export' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Export and reopen synthetic stereo audio
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/check.swift" <<'SWIFT'
+          import AVFoundation
+          import Foundation
+
+          let file = URL(fileURLWithPath: CommandLine.arguments[1])
+          let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+          let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 64)!
+          input.frameLength = 64
+          for idx in 0..<64 {
+              input.floatChannelData![0][idx] = 0.25
+              input.floatChannelData![1][idx] = -0.5
+          }
+          func save() throws {
+              let settings: [String: Any] = [
+                  AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000,
+                  AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 16,
+                  AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+              ]
+              let out = try AVAudioFile(forWriting: file, settings: settings,
+                                        commonFormat: .pcmFormatFloat32, interleaved: false)
+              try out.write(from: input)
+          }
+          try save()
+          let reader = try AVAudioFile(forReading: file, commonFormat: .pcmFormatFloat32, interleaved: false)
+          let fetched = AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: 64)!
+          try reader.read(into: fetched)
+          precondition(reader.fileFormat.sampleRate == 48000 && reader.fileFormat.channelCount == 2)
+          precondition(reader.length == 64 && fetched.frameLength == 64)
+          let channels = fetched.floatChannelData!
+          for idx in 0..<64 {
+              precondition(abs(channels[0][idx] - 0.25) < 0.001)
+              precondition(abs(channels[1][idx] + 0.5) < 0.001)
+          }
+          print("sample_rate=48000 frames=64 channels=2 left=\(channels[0][0]) right=\(channels[1][0])")
+          print("MACOS_AVAUDIOFILE_STEREO_EXPORT_QA_OK")
+          SWIFT
+          swift "$tmp/check.swift" "$tmp/fixture.wav"
+
