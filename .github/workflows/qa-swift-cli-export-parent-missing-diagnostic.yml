@@ -1,0 +1,61 @@
+
+name: QA Swift CLI missing export directory
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-cli-export-parent-missing-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Separate read success from a failed atomic export
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > export.swift <<'SWIFT'
+          import Foundation
+
+          let source = CommandLine.arguments[1]
+          let target = CommandLine.arguments[2]
+          func fail(_ message: String, _ code: Int32) -> Never {
+              FileHandle.standardError.write(Data((message + "\n").utf8))
+              exit(code)
+          }
+
+          let data: Data
+          do {
+              data = try Data(contentsOf: URL(fileURLWithPath: source))
+          } catch {
+              fail("읽기 실패: " + source, 2)
+          }
+
+          do {
+              try data.write(to: URL(fileURLWithPath: target), options: .atomic)
+          } catch {
+              fail("내보내기 실패: " + target, 3)
+          }
+          print("내보내기 완료")
+          SWIFT
+          xcrun swiftc export.swift -o export-cli
+          printf '%s\n' '보존할 원본 🎛️' > '원본.txt'
+          cp '원본.txt' original.bin
+          rc=0
+          ./export-cli '원본.txt' '출력 폴더/보고서.txt' > failure.out 2> failure.err || rc=$?
+          test "$rc" -eq 3
+          test ! -s failure.out
+          test ! -e '출력 폴더'
+          grep -Fx '내보내기 실패: 출력 폴더/보고서.txt' failure.err
+          cmp original.bin '원본.txt'
+          mkdir '출력 폴더'
+          ./export-cli '원본.txt' '출력 폴더/보고서.txt' > success.out 2> success.err
+          test ! -s success.err
+          grep -Fx '내보내기 완료' success.out
+          cmp original.bin '출력 폴더/보고서.txt'
+          echo SWIFT_CLI_EXPORT_PARENT_MISSING_DIAGNOSTIC_QA_OK
+
