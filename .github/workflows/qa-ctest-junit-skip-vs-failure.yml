@@ -1,0 +1,55 @@
+
+name: QA CTest JUnit skip versus failure
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  junit:
+    if: github.head_ref == 'dots-qa-ctest-junit-skip-vs-failure' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check three distinct outcomes in one JUnit report
+        shell: bash
+        run: |
+          set -eu
+          root="$(mktemp -d)"
+          trap 'rm -rf "$root"' EXIT
+          cd "$root"
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.21)
+          project(QA NONE)
+          enable_testing()
+          add_test(NAME passed COMMAND /bin/bash -c "exit 0")
+          add_test(NAME skipped COMMAND /bin/bash -c "exit 77")
+          set_tests_properties(skipped PROPERTIES SKIP_RETURN_CODE 77)
+          add_test(NAME failed COMMAND /bin/bash -c "exit 7")
+          CMAKE
+          cmake -S . -B build
+          set +e
+          ctest --test-dir build --output-junit "$root/junit.xml" --output-on-failure
+          rc=$?
+          set -e
+          printf 'ctest_exit=%s\n' "$rc"
+          test "$rc" -ne 0
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("junit.xml").getroot()
+          cases = root.findall(".//testcase")
+          assert len(cases) == 3, len(cases)
+          outcomes = {}
+          for case in cases:
+              if case.find("skipped") is not None:
+                  status = "skipped"
+              elif case.find("failure") is not None:
+                  status = "failed"
+              else:
+                  status = "passed"
+              outcomes[case.attrib["name"]] = status
+          print(outcomes, flush=True)
+          assert outcomes == {"passed": "passed", "skipped": "skipped", "failed": "failed"}, outcomes
+          PY
+          echo CTEST_JUNIT_SKIP_VS_FAILURE_QA_OK
+
