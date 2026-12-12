@@ -1,0 +1,39 @@
+
+name: QA CMake install component isolation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-cmake-install-component-runtime-only' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Install runtime and development components separately
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.21)
+          project(ComponentFixture LANGUAGES C)
+          add_executable(qa_component main.c)
+          install(TARGETS qa_component RUNTIME DESTINATION bin COMPONENT Runtime)
+          install(FILES qa_component.h DESTINATION include COMPONENT Development)
+          CMAKE
+          printf '%s\n' '#include <stdio.h>' 'int main(void) { puts("component=runtime"); return 0; }' > main.c
+          printf '%s\n' '#define QA_COMPONENT_VERSION 1' > qa_component.h
+          cmake -S . -B build
+          cmake --build build --config Release
+          cmake --install build --config Release --prefix "$work/런타임 설치" --component Runtime
+          cmake --install build --config Release --prefix "$work/개발 설치" --component Development
+          test "$("$work/런타임 설치/bin/qa_component")" = 'component=runtime'
+          test ! -e "$work/런타임 설치/include/qa_component.h"
+          test ! -e "$work/개발 설치/bin/qa_component"
+          cmp qa_component.h "$work/개발 설치/include/qa_component.h"
+          echo CMAKE_INSTALL_COMPONENT_RUNTIME_ONLY_QA_OK
+
