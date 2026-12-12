@@ -1,0 +1,37 @@
+
+name: QA Python CLI exit and tee log
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-python-cli-tee-pipefail-log-contract' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Preserve exit status and diagnostics through tee
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > check.py <<'PY'
+          import sys
+          if sys.argv[1] == "bad":
+              print("설정 파일: 필수 값 없음", file=sys.stderr)
+              raise SystemExit(23)
+          print("설정 검증 완료")
+          PY
+          rc=0
+          python3 -X utf8 check.py bad 2>&1 | tee rejected.log || rc=$?
+          test "$rc" -eq 23
+          printf '%s\n' '설정 파일: 필수 값 없음' > expected-rejected.log
+          cmp expected-rejected.log rejected.log
+          python3 -X utf8 check.py good 2>&1 | tee accepted.log
+          printf '%s\n' '설정 검증 완료' > expected-accepted.log
+          cmp expected-accepted.log accepted.log
+          echo PYTHON_CLI_TEE_PIPEFAIL_LOG_CONTRACT_QA_OK
+
