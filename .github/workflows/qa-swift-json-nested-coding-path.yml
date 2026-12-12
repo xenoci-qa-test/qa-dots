@@ -1,0 +1,52 @@
+
+name: QA Swift nested JSON error path
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-json-nested-coding-path' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Distinguish nested field errors from valid input
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > check.swift <<'SWIFT'
+          import Foundation
+
+          struct Config: Decodable {
+              struct Item: Decodable {
+                  let retryCount: Int
+              }
+              let items: [Item]
+          }
+
+          let decoder = JSONDecoder()
+          let bad = Data(#"{"items":[{"retryCount":1},{"retryCount":"둘"}]}"#.utf8)
+          do {
+              _ = try decoder.decode(Config.self, from: bad)
+              fatalError("wrong type unexpectedly decoded")
+          } catch DecodingError.typeMismatch(let type, let context) {
+              let path = context.codingPath
+              precondition(type == Int.self && path.count == 3)
+              precondition(path[0].stringValue == "items")
+              precondition(path[1].intValue == 1)
+              precondition(path[2].stringValue == "retryCount")
+              print("typeMismatch at items[1].retryCount")
+          }
+
+          let fixed = Data(#"{"items":[{"retryCount":1},{"retryCount":2}]}"#.utf8)
+          let config = try decoder.decode(Config.self, from: fixed)
+          precondition(config.items.map { $0.retryCount } == [1, 2])
+          print("SWIFT_JSON_NESTED_CODING_PATH_QA_OK")
+          SWIFT
+          xcrun swiftc check.swift -o check
+          ./check
+
