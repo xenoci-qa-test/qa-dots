@@ -1,0 +1,60 @@
+
+name: "QA: AppKit RTF Unicode and style roundtrip"
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-appkit-rtf-attributed-roundtrip' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 4
+    steps:
+      - name: "Round-trip a sample document"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          out="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/check.swift" <<'SWIFT'
+          import AppKit
+          import Foundation
+
+          let text = "한글 제목\n설명 🧪"
+          let heading = "한글 제목"
+          let range = NSRange(location: 0, length: (heading as NSString).length)
+          let full = NSRange(location: 0, length: (text as NSString).length)
+          let source = NSMutableAttributedString(string: text)
+          source.addAttribute(.font, value: NSFont.systemFont(ofSize: 12), range: full)
+          source.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+          let file = URL(fileURLWithPath: CommandLine.arguments[1])
+          let data = try source.data(from: full, documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+          try data.write(to: file)
+          let result = try NSAttributedString(url: file, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
+          func verify(_ valid: Bool, _ field: String) {
+              guard valid else {
+                  FileHandle.standardError.write(Data("RTF field mismatch: \(field)\n".utf8))
+                  exit(1)
+              }
+          }
+          verify(result.string == text, "Unicode text and line breaks")
+          func underline(_ index: Int) -> Int {
+              (result.attribute(.underlineStyle, at: index, effectiveRange: nil) as? NSNumber)?.intValue ?? 0
+          }
+          verify((0..<range.length).allSatisfy { underline($0) == NSUnderlineStyle.single.rawValue }, "heading underline")
+          verify(((range.length + 1)..<result.length).allSatisfy { underline($0) == 0 }, "body must not inherit underline")
+          print("utf16_units=\(result.length) heading_underline=\(underline(0)) body_underline=\(underline(range.length + 1))")
+          print("MACOS_APPKIT_RTF_ATTRIBUTED_ROUNDTRIP_QA_OK")
+          SWIFT
+          swift "$tmp/check.swift" "$out/sample.rtf" 2>&1 | tee "$out/roundtrip.log"
+      - name: "Save RTF and logs"
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: macos-appkit-rtf-attributed-roundtrip
+          path: evidence/
+          retention-days: 3
+
