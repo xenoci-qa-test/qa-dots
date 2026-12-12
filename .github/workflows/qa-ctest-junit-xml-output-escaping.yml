@@ -1,0 +1,44 @@
+
+name: QA CTest JUnit XML output escaping
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-ctest-junit-xml-output-escaping' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify JUnit can be parsed after a test fails
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.21)
+          project(ReportFixture NONE)
+          enable_testing()
+          add_test(NAME passing COMMAND /bin/echo "한글 <ok> & pass")
+          add_test(NAME failing COMMAND /bin/bash -c [=[printf '%s\n' '한글 <bad> & fail'; exit 7]=])
+          CMAKE
+          cmake -S . -B build
+          rc=0
+          ctest --test-dir build --output-on-failure --output-junit "$work/report.xml" || rc=$?
+          test "$rc" -ne 0
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("report.xml").getroot()
+          cases = {case.attrib["name"]: case for case in root.iter("testcase")}
+          assert set(cases) == {"passing", "failing"}
+          assert cases["passing"].find("failure") is None
+          assert cases["failing"].find("failure") is not None
+          assert "한글 <ok> & pass" in (cases["passing"].findtext("system-out") or "")
+          assert "한글 <bad> & fail" in (cases["failing"].findtext("system-out") or "")
+          print("CTEST_JUNIT_XML_OUTPUT_ESCAPING_QA_OK")
+          PY
+
