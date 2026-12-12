@@ -1,0 +1,41 @@
+
+name: QA Swift deprecated API diagnostics
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-swift-deprecation-warnings-as-errors' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check warning, strict failure, and suggested API recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          cat > APIs.swift <<'SWIFT'
+          @available(*, deprecated, renamed: "currentGreeting()")
+          func oldGreeting() -> String { currentGreeting() }
+          func currentGreeting() -> String { "안녕하세요" }
+          SWIFT
+          printf '%s\n' 'print(oldGreeting())' > main.swift
+          swiftc APIs.swift main.swift -o ordinary > ordinary.log 2>&1
+          grep -E 'warning:.*oldGreeting.*deprecated' ordinary.log
+          test "$(./ordinary)" = '안녕하세요'
+          status=0
+          swiftc -warnings-as-errors APIs.swift main.swift -o strict > strict.log 2>&1 || status=$?
+          test "$status" -ne 0
+          test ! -e strict
+          grep -E 'error:.*oldGreeting.*deprecated' strict.log
+          grep -F 'currentGreeting()' strict.log
+          printf '%s\n' 'print(currentGreeting())' > main.swift
+          swiftc -warnings-as-errors APIs.swift main.swift -o strict
+          test "$(./strict)" = '안녕하세요'
+          printf 'strict_before=%s strict_after=0\n' "$status"
+          echo SWIFT_DEPRECATION_WARNINGS_AS_ERRORS_QA_OK
+
