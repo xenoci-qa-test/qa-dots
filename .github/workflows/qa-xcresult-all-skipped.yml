@@ -1,3 +1,60 @@
 
-{"name":"QA Dots skipped versus no match","on":{"pull_request":{"types":["opened"]}},"permissions":{"contents":"read"},"jobs":{"compare":{"if":"github.head_ref == 'dots-qa-xcresult-all-skipped' && github.event.pull_request.head.repo.full_name == github.repository","runs-on":"xenoci-macos-latest","timeout-minutes":6,"steps":[{"shell":"bash","run":"set -euo pipefail\nmkdir -p evidence\ne=\"$PWD/evidence\"\ncd \"$(mktemp -d)\"\nmkdir Tests\ncat >project.yml <<'EOF'\nname: QA\ntargets:\n  QATests:\n    type: bundle.unit-test\n    platform: macOS\n    sources: [Tests]\n    settings:\n      GENERATE_INFOPLIST_FILE: YES\n      SWIFT_VERSION: '5.0'\nschemes:\n  QA:\n    build:\n      targets: {QATests: [test]}\n    test:\n      targets: [QATests]\nEOF\nprintf '%s\\n' 'import XCTest' 'final class SkipTests: XCTestCase { func testSkip() throws { try XCTSkipIf(true, \"qa-skip\") } }' > Tests/SkipTests.swift\nxcodegen generate\nfor t in testSkip testAbsent; do\n  rc=0\n  xcodebuild -quiet -project QA.xcodeproj -scheme QA -destination platform=macOS -parallel-testing-enabled NO -derivedDataPath Derived -resultBundlePath \"$t.xcresult\" -only-testing:\"QATests/SkipTests/$t\" CODE_SIGNING_ALLOWED=NO test >\"$e/$t.log\" 2>&1 || rc=$?\n  echo \"$t exit=$rc\"\n  xcrun xcresulttool get test-results summary --path \"$t.xcresult\" >\"$e/$t.json\"\n  n=0\n  if [ \"$t\" = testSkip ]; then n=1; fi\n  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); k=(\"passedTests\",\"failedTests\",\"skippedTests\",\"totalTestCount\"); v=[d[x] for x in k]; print(dict(zip(k,v))); n=int(sys.argv[2]); assert v==[0,0,n,n] and sys.argv[3]==\"0\"' \"$e/$t.json\" \"$n\" \"$rc\"\ndone\n"},{"if":"always()","uses":"actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f","with":{"name":"all-skipped-evidence","path":"evidence/","retention-days":3}}]}}}
+name: QA Dots skipped versus no match
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.head_ref == 'dots-qa-xcresult-all-skipped' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compare all-skipped and zero selected tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          e="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          mkdir Tests
+          cat >project.yml <<'EOF'
+          name: QA
+          targets:
+            QATests:
+              type: bundle.unit-test
+              platform: macOS
+              sources: [Tests]
+              settings:
+                GENERATE_INFOPLIST_FILE: YES
+                SWIFT_VERSION: '5.0'
+          schemes:
+            QA:
+              build:
+                targets: {QATests: [test]}
+              test:
+                targets: [QATests]
+          EOF
+          printf '%s\n' 'import XCTest' 'final class SkipTests: XCTestCase { func testSkip() throws { try XCTSkipIf(true, "qa-skip") } }' > Tests/SkipTests.swift
+          xcodegen generate
+          for t in testSkip testAbsent; do
+            rc=0
+            xcodebuild -quiet -project QA.xcodeproj -scheme QA -destination platform=macOS -parallel-testing-enabled NO -derivedDataPath Derived -resultBundlePath "$t.xcresult" -only-testing:"QATests/SkipTests/$t" CODE_SIGNING_ALLOWED=NO test >"$e/$t.log" 2>&1 || rc=$?
+            echo "$t exit=$rc"
+            xcrun xcresulttool get test-results summary --path "$t.xcresult" >"$e/$t.json"
+            n=0
+            if [ "$t" = testSkip ]; then n=1; fi
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); k=("passedTests","failedTests","skippedTests","totalTestCount"); v=[d[x] for x in k]; print(dict(zip(k,v))); n=int(sys.argv[2]); assert v==[0,0,n,n] and sys.argv[3]=="0"' "$e/$t.json" "$n" "$rc"
+          done
+          echo XCRESULT_ALL_SKIPPED_VS_NO_MATCH_QA_OK
+      - name: Save both summaries
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: all-skipped-evidence
+          path: evidence/
+          retention-days: 3
 
