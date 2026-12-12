@@ -22,7 +22,7 @@ jobs:
           cmake_minimum_required(VERSION 3.20)
           project(QA NONE)
           enable_testing()
-          add_test(NAME actual_smoke COMMAND ${CMAKE_COMMAND} -E echo "actual smoke ran")
+          add_test(NAME actual_smoke COMMAND cmake -E echo "actual smoke ran")
           CMAKE
           cmake -S . -B build
           ctest --test-dir build -R '^typo_smoke$' --no-tests=ignore > empty.log 2>&1
