@@ -1,0 +1,16 @@
+name: rnb-isolation-probe
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: xenoci-macos
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          gw=$(route -n get default 2>/dev/null | awk '/gateway/{print $2}'); me=$(ipconfig getifaddr en0 2>/dev/null || true)
+          echo "self=$me gw=$gw"
+          t(){ if nc -z -G 3 -w 3 "$1" "$2" >/dev/null 2>&1; then echo "OPEN $1:$2"; else echo "closed $1:$2"; fi; }
+          for p in 22 80 443 3128 3130 3142 3143 5900 8080 9000; do t "$gw" $p; done
+          for h in 192.168.64.2 192.168.64.3 192.168.65.1 192.168.65.2 192.168.50.1 192.168.50.2 172.30.1.1 172.30.1.50 10.25.0.1 100.96.60.46 169.254.169.254 127.0.0.1; do for p in 22 80 443 3142; do t $h $p; done; done
+          curl -s -m 3 -o /dev/null -w "metadata_http=%{http_code}\n" http://169.254.169.254/latest/meta-data/ || echo metadata_http=000
