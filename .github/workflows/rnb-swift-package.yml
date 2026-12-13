@@ -29,7 +29,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/org.swift.swiftpm
-          key: rnb-spm-${{ hashFiles('Package.swift') }}
+          key: rnb-spm-v2-${{ hashFiles('Package.swift') }}
       - name: build and test
         run: |
           echo "cache-hit=${{ steps.c.outputs.cache-hit }}"
