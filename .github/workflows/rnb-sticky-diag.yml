@@ -1,0 +1,25 @@
+name: rnb-sticky-diag
+on:
+  workflow_dispatch:
+jobs:
+  diag:
+    runs-on: xenoci-macos
+    timeout-minutes: 15
+    steps:
+      - name: env
+        run: |
+          echo "cfg_set=${XENOCI_STICKY_CONFIG:+yes} cap_set=${XENOCI_CACHE_JOB_CAPABILITY:+yes}"
+          echo "results_url=$(cat ~/.xenoci-results-url 2>/dev/null || echo none) probe_none=$(cat ~/.xenoci-cache-probe.none 2>/dev/null || echo -)"
+          for n in ~/actions-runner/externals/node*/bin/node; do echo "$n"; head -c 200 "$n" | head -3; echo; done
+          grep -o 'case "${XENOCI_STICKY_CONFIG[^)]*)' ~/actions-runner/externals/node24/bin/node || echo no-case
+          ls -la ~/.xenoci/ 2>&1 | head
+      - uses: useblacksmith/stickydisk@v1
+        with:
+          key: rnb-diag
+          path: diagdir
+      - name: after
+        if: always()
+        run: |
+          ls -la ~/.xenoci/ 2>&1 | head
+          L=$(ls ~/.xenoci/sd-*.mjs 2>/dev/null | head -1); echo "loader=$L"
+          grep -o 'U=$(cat[^}]*}' ~/actions-runner/externals/node24/bin/node | head -c 1200; echo
