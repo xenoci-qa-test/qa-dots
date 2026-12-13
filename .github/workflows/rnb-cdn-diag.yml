@@ -1,0 +1,14 @@
+name: rnb-cdn-diag
+on:
+  workflow_dispatch:
+jobs:
+  diag:
+    runs-on: xenoci-macos
+    timeout-minutes: 15
+    steps:
+      - name: cdn
+        run: |
+          echo "proxy=${HTTPS_PROXY:+set} no_proxy=${NO_PROXY:-}"
+          for u in https://cdn.cocoapods.org/CocoaPods-version.yml https://cdn.cocoapods.org/all_pods_versions_0_0_0.txt https://cdn.jsdelivr.net/cocoa/CocoaPods-version.yml; do curl -sS -o /dev/null -w "$u %{http_code} %{size_download}\n" -m 30 "$u" 2>&1; done
+          ls -la ~/.cocoapods/repos 2>&1 | head
+          (pod repo add-cdn trunk https://cdn.cocoapods.org/ --verbose 2>&1 || true) | tail -25
