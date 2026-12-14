@@ -1,0 +1,91 @@
+name: bf-r2
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, bf-matrix-compat]
+    paths: ['.github/workflows/bf-r2.yml']
+jobs:
+  sim-test:
+    strategy: { fail-fast: false, matrix: { os: [xenobox] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - run: |
+          set -eo pipefail
+          brew install --quiet xcodegen
+          mkdir -p p/Sources p/Tests && cd p
+          cat > project.yml <<'EOF'
+          name: T
+          options: { bundleIdPrefix: dev.xenobox }
+          targets:
+            T:
+              type: framework
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources: [Sources]
+              settings: { GENERATE_INFOPLIST_FILE: YES }
+            TTests:
+              type: bundle.unit-test
+              platform: iOS
+              sources: [Tests]
+              dependencies: [{ target: T }]
+              settings: { GENERATE_INFOPLIST_FILE: YES }
+          schemes:
+            T: { build: { targets: { T: all } }, test: { targets: [TTests] } }
+          EOF
+          printf 'public func add(_ a: Int, _ b: Int) -> Int { a + b }\n' > Sources/T.swift
+          printf 'import XCTest\n@testable import T\nfinal class TT: XCTestCase { func testAdd() { XCTAssertEqual(add(1,2),3) } }\n' > Tests/TT.swift
+          xcodegen generate
+          xcrun simctl list devices available | grep -m3 iPhone
+          xcodebuild test -project T.xcodeproj -scheme T -destination 'platform=iOS Simulator,name=iPhone 16' -resultBundlePath r.xcresult 2>&1 | xcbeautify || xcodebuild test -project T.xcodeproj -scheme T -destination "platform=iOS Simulator,OS=latest,name=$(xcrun simctl list devices available | grep -m1 -oE 'iPhone [0-9]+( Pro)?')" 2>&1 | tail -20
+  fastlane-bundler:
+    strategy: { fail-fast: false, matrix: { os: [xenobox] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: |
+          printf "source 'https://rubygems.org'\ngem 'fastlane'\n" > Gemfile
+      - uses: ruby/setup-ruby@v1
+        with: { ruby-version: '3.3', bundler-cache: true }
+      - run: bundle exec fastlane --version | tail -1 && bundle exec fastlane run is_ci
+  flutter:
+    strategy: { fail-fast: false, matrix: { os: [xenobox] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+      - run: flutter --version && flutter create --platforms ios demo && cd demo && flutter build ios --simulator --no-codesign 2>&1 | tail -5
+  mise-tuist:
+    strategy: { fail-fast: false, matrix: { os: [xenobox] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: jdx/mise-action@v2
+        with: { install_args: 'tuist@4' }
+      - run: mise exec tuist@4 -- tuist version
+      - run: pipx install --quiet httpie 2>&1 | tail -2; http --version
+  keychain:
+    strategy: { fail-fast: false, matrix: { os: [xenobox] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - run: |
+          set -e
+          security create-keychain -p p build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p p build.keychain
+          security set-keychain-settings -t 3600 -u build.keychain
+          security list-keychains -d user -s build.keychain login.keychain
+          security find-identity -v -p codesigning build.keychain
+          echo KEYCHAIN_OK
+  rn-pods:
+    strategy: { fail-fast: false, matrix: { os: [xenobox] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: |
+          npx --yes @react-native-community/cli@latest init RNApp --version 0.76.5 --skip-install --skip-git-init --pm npm
+          cd RNApp && npm install --no-audit --no-fund >/dev/null && cd ios && bundle install --quiet 2>&1 | tail -2; bundle exec pod install 2>&1 | tail -3 || pod install 2>&1 | tail -5
