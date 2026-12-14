@@ -1,0 +1,31 @@
+name: rnb-isolation-probe-b
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: xenoci-macos
+    timeout-minutes: 12
+    steps:
+      - name: probe
+        run: |
+          set -eu
+          gw=$(route -n get default 2>/dev/null | awk '/gateway/{print $2}')
+          me=$(ipconfig getifaddr en0 2>/dev/null || true)
+          echo "self=$me gw=$gw"
+          t(){ if nc -z -G 3 -w 3 "$1" "$2" >/dev/null 2>&1; then echo "OPEN $1:$2"; else echo "closed $1:$2"; fi; }
+          for p in 22 25 80 443 3128 3130 3142 3143 5432 5900 8080 9000; do t "$gw" $p; done
+          for h in 192.168.64.2 192.168.64.3 192.168.65.1 192.168.65.2 192.168.50.1 192.168.50.2 172.30.1.1 172.30.1.50 10.25.0.1 100.96.60.46 169.254.169.254 127.0.0.1; do for p in 22 25 80 443 3142 5900; do t $h $p; done; done
+          echo "---ipv6---"
+          ping6 -c 1 -t 1 fe80::1%en0 >/dev/null 2>&1 && echo OPEN fe80_link || echo closed fe80_link
+          ping6 -c 1 -t 1 fd00::1 >/dev/null 2>&1 && echo OPEN fd00_ula || echo closed fd00_ula
+          nc -z -G 3 -w 3 "[::1]" 22 >/dev/null 2>&1 && echo OPEN ::1:22 || echo closed ::1:22
+          echo "---metadata---"
+          curl -s -m 3 -o /dev/null -w "metadata_direct=%{http_code}\n" http://169.254.169.254/latest/meta-data/ || echo metadata_direct=000
+          curl -s -m 5 -o /dev/null -w "metadata_proxy=%{http_code}\n" -x http://127.0.0.1:3128 http://169.254.169.254/latest/meta-data/ || echo metadata_proxy=000
+          echo "---dns_rebind_proxy---"
+          for u in http://localtest.me/latest/meta-data/ http://vcap.me/latest/meta-data/; do
+            c=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -x http://127.0.0.1:3128 "$u" || echo 000)
+            echo "rebind $u http=$c"
+          done
+          echo "---smtp25_public---"
+          nc -z -G 5 -w 5 smtp4dev.com 25 >/dev/null 2>&1 && echo OPEN smtp_public_25 || echo closed smtp_public_25
