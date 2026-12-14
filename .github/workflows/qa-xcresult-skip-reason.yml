@@ -1,0 +1,113 @@
+
+name: QA Dots xcresult skip reason evidence
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  xcresult-skip-reason:
+    if: github.head_ref == 'dots-qa-xcresult-skip-reason' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 6
+    steps:
+      - name: Inspect an XCTest skip in the summary and test details
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          mkdir -p "$evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$tmp/Tests"
+          cat > "$tmp/project.yml" <<'YAML'
+          name: QAAttachment
+          targets:
+            QAAttachmentTests:
+              type: bundle.unit-test
+              platform: macOS
+              deploymentTarget: '14.0'
+              sources: [Tests]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  SWIFT_VERSION: '5.0'
+          schemes:
+            QAAttachment:
+              build:
+                targets:
+                  QAAttachmentTests: [test]
+              test:
+                targets:
+                  - QAAttachmentTests
+          YAML
+          cat > "$tmp/Tests/AttachmentTests.swift" <<'SWIFT'
+          import Foundation
+          import XCTest
+          final class AttachmentTests: XCTestCase {
+              func testPassingControl() {
+                  XCTAssertTrue(true)
+              }
+              func testSkipsWithReason() throws {
+                  throw XCTSkip("qa-skip-reason: 시뮬레이터 조건 미충족")
+              }
+          }
+          SWIFT
+          cd "$tmp"
+          xcodegen generate 2>&1 | tee "$evidence/generate.log"
+          status=0
+          xcodebuild -quiet -project QAAttachment.xcodeproj -scheme QAAttachment \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$tmp/Derived" -resultBundlePath "$tmp/Result.xcresult" \
+            CODE_SIGNING_ALLOWED=NO test > "$evidence/xcode-test.log" 2>&1 || status=$?
+          printf 'xcodebuild_exit=%s\n' "$status" | tee "$evidence/outcome.txt"
+          test "$status" -eq 0
+          test -d "$tmp/Result.xcresult"
+          xcrun xcresulttool get test-results summary --path "$tmp/Result.xcresult" > "$evidence/test-summary.json"
+          xcrun xcresulttool get test-results tests --path "$tmp/Result.xcresult" > "$evidence/tests.json"
+          python3 - "$evidence" "$tmp/Result.xcresult" <<'PY' | tee "$evidence/skip-comparison.json"
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          result = json.loads((evidence / "test-summary.json").read_bytes())
+          tests = json.loads((evidence / "tests.json").read_bytes())
+          assert result["passedTests"] == 1 and result["skippedTests"] == 1 and result["failedTests"] == 0, result
+          def objects(value):
+              if isinstance(value, dict):
+                  yield value
+                  for child in value.values():
+                      yield from objects(child)
+              elif isinstance(value, list):
+                  for child in value:
+                      yield from objects(child)
+          node = next((n for n in objects(tests) if "testSkipsWithReason" in n.get("name", "")), {})
+          test_id = node.get("nodeIdentifierURL") or node.get("nodeIdentifier")
+          marker = "qa-skip-reason: 시뮬레이터 조건 미충족"
+          present = {"summary": marker in json.dumps(result, ensure_ascii=False),
+                     "tree": marker in json.dumps(tests, ensure_ascii=False),
+                     "raw_xcode_log": marker in (evidence / "xcode-test.log").read_text(errors="replace")}
+          statuses = {}
+          if test_id:
+              for mode in ("test-details", "activities"):
+                  p = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", mode,
+                                      "--path", sys.argv[2], "--test-id", test_id],
+                                     capture_output=True, text=True, timeout=20)
+                  (evidence / f"{mode}.json").write_text(p.stdout, encoding="utf-8")
+                  (evidence / f"{mode}.stderr").write_text(p.stderr, encoding="utf-8")
+                  statuses[mode] = p.returncode
+                  try:
+                      present[mode] = marker in json.dumps(json.loads(p.stdout), ensure_ascii=False)
+                  except ValueError:
+                      present[mode] = False
+          print(json.dumps({"passed": result["passedTests"], "skipped": result["skippedTests"], "test_id": test_id,
+                            "reason_present": present, "detail_exit": statuses}, ensure_ascii=False))
+          PY
+      - name: Save XCTest skip diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: xcresult-skip-reason-evidence
+          path: evidence/
+          retention-days: 3
+
