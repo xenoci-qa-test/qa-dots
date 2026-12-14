@@ -21,7 +21,9 @@ jobs:
           mkdir -p /tmp/m && cd /tmp/m && swift package init --type executable --name M >/dev/null && swift build 2>&1 | tail -2 && echo SPM_OK || echo SPM_FAIL
       - name: actions-cache
         uses: actions/cache@v4
-        with: { path: /tmp/m/.build, key: bf-tools3-${{ runner.os }}-${{ github.run_id }} }
+        with:
+          path: /tmp/m/.build
+          key: bf-tools3-${{ runner.os }}-${{ github.run_id }}
       - name: keychain
         run: |
           security list-keychains; security default-keychain
