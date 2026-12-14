@@ -1,0 +1,72 @@
+
+name: QA Dots Box preflight launch screen reference resolution
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  launch-screen:
+    if: github.head_ref == 'dots-qa-preflight-launch-reference' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare no launch screen, generated launch screen, and a missing storyboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home" "$tmp/empty"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          for variant in none generated missing-storyboard; do
+            work="$tmp/$variant"
+            mkdir -p "$work/Sources"
+            cat > "$work/project.yml" <<'YAML'
+          name: QALaunchRef
+          targets:
+            QALaunchRef:
+              type: application
+              platform: iOS
+              deploymentTarget: '17.0'
+              sources: [Sources]
+              settings:
+                base:
+                  GENERATE_INFOPLIST_FILE: YES
+                  PRODUCT_BUNDLE_IDENTIFIER: dev.xenobox.qa.launchref
+          YAML
+            cat > "$work/Sources/App.swift" <<'SWIFT'
+          import SwiftUI
+          @main struct QAApp: App {
+              var body: some Scene { WindowGroup { Text("QA") } }
+          }
+          SWIFT
+            if [[ "$variant" == generated ]]; then
+              printf '        INFOPLIST_KEY_UILaunchScreen_Generation: YES\n' >> "$work/project.yml"
+            elif [[ "$variant" == missing-storyboard ]]; then
+              printf '        INFOPLIST_KEY_UILaunchStoryboardName: AbsentLaunchFixture\n' >> "$work/project.yml"
+              test ! -e "$work/Sources/AbsentLaunchFixture.storyboard"
+            fi
+            (cd "$work"; xcodegen generate) > "$evidence/$variant-gen.log" 2>&1
+            grep -E 'UILaunch' "$work/QALaunchRef.xcodeproj/project.pbxproj" > "$evidence/$variant-build-settings.txt" || true
+            status=0
+            (cd "$tmp/empty"; env -i PATH="$PATH" HOME="$tmp/home" BOX_TELEMETRY=0 DO_NOT_TRACK=1 \
+              "$tmp/cli/node_modules/.bin/box" preflight --path "$work" --json) \
+              > "$evidence/$variant.json" 2> "$evidence/$variant.stderr" || status=$?
+            python3 - "$variant" "$status" "$evidence/$variant.json" <<'PY' | tee -a "$evidence/launch-comparison.jsonl"
+          import json, sys
+          with open(sys.argv[3]) as f:
+              result = json.load(f)
+          print(json.dumps({"case": sys.argv[1], "exit": int(sys.argv[2]),
+              "launch_findings": [x for x in result.get("findings", []) if "launch" in x.get("rule", "").lower()]}))
+          PY
+          done
+      - name: Save launch screen diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-preflight-launch-reference
+          path: evidence/
+          retention-days: 3
+
