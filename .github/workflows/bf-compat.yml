@@ -1,0 +1,121 @@
+name: compat
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/bf-compat.yml']
+jobs:
+  tools:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xenobox]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: env
+        run: |
+          sw_vers; uname -m; whoami; echo "HOME=$HOME"; echo "PATH=$PATH"
+          echo "RUNNER_TOOL_CACHE=$RUNNER_TOOL_CACHE"; echo "AGENT_TOOLSDIRECTORY=$AGENT_TOOLSDIRECTORY"; echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          ls -d /Applications/Xcode*.app; xcode-select -p; xcodebuild -version
+          for t in brew git git-lfs gh jq yq node npm python3 pip3 ruby gem bundle pod fastlane swiftlint swiftformat xcbeautify xcpretty tuist java go cmake wget curl zstd 7z aria2c gpg ccache carthage mint xcodes ; do printf "%-12s " $t; (command -v $t >/dev/null && ($t --version 2>&1 || $t version 2>&1) | head -1) || echo MISSING; done
+          xcrun simctl list runtimes
+      - name: sudo
+        run: sudo -n true && echo SUDO_OK
+      - name: brew install
+        run: brew install --quiet tree && tree --version
+  setup-actions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xenobox]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: node -v && npm -v && npx --yes cowsay hi
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: python --version && pip install --quiet requests && python -c "import requests;print(requests.__version__)"
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - run: java -version && echo "JAVA_HOME=$JAVA_HOME"
+      - uses: ruby/setup-ruby@v1
+        with: { ruby-version: '3.3' }
+      - run: ruby -v && gem install --no-document fastlane -v 2.228.0 >/dev/null && fastlane --version | tail -2
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.23' }
+      - run: go version
+  xcode-select:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xenobox]
+        xcode: ['16.4', 'latest-stable']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with: { xcode-version: '${{ matrix.xcode }}' }
+      - run: xcodebuild -version && xcrun --show-sdk-version --sdk iphonesimulator
+  artifacts-cache:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xenobox]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - run: mkdir -p out && head -c 5000000 /dev/urandom > out/blob.bin && echo hi > out/a.txt
+      - uses: actions/cache@v4
+        with: { path: out, key: 'bfm-${{ matrix.os }}-${{ github.run_id }}' }
+      - uses: actions/upload-artifact@v4
+        with: { name: 'art-${{ matrix.os }}', path: out }
+      - uses: actions/download-artifact@v4
+        with: { name: 'art-${{ matrix.os }}', path: back }
+      - run: cmp out/blob.bin back/blob.bin && echo ARTIFACT_OK
+  pods-ios:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xenobox]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: create app and pod install
+        run: |
+          set -x
+          mkdir -p app && cd app
+          cat > project.yml <<'EOF'
+          name: Demo
+          options: { bundleIdPrefix: dev.xenobox }
+          targets:
+            Demo:
+              type: application
+              platform: iOS
+              deploymentTarget: "15.0"
+              sources: [Sources]
+              settings: { GENERATE_INFOPLIST_FILE: YES, CODE_SIGNING_ALLOWED: NO }
+          EOF
+          mkdir Sources && printf 'import SwiftUI\n@main struct A: App { var body: some Scene { WindowGroup { Text("hi") } } }\n' > Sources/App.swift
+          brew install --quiet xcodegen
+          xcodegen generate
+          printf "platform :ios, '15.0'\ntarget 'Demo' do\n  use_frameworks!\n  pod 'Alamofire', '~> 5.9'\nend\n" > Podfile
+          pod install
+          xcodebuild -workspace Demo.xcworkspace -scheme Demo -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build | tail -5
+  swiftlint-tuist:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, xenobox]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - run: |
+          mkdir s && printf 'let x = 1\n' > s/a.swift
+          (command -v swiftlint || brew install --quiet swiftlint) && swiftlint lint s
+      - run: |
+          curl -Ls https://mise.run | sh
+          ~/.local/bin/mise use -g tuist@4 && ~/.local/bin/mise exec -- tuist version
