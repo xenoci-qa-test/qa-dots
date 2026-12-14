@@ -1,0 +1,18 @@
+name: bf-rnfetch
+on:
+  push:
+    branches: [bf-matrix-compat]
+    paths: ['.github/workflows/bf-rnfetch.yml']
+jobs:
+  f:
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3] } }
+    runs-on: xenobox
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: |
+          R=$(npm config get registry --workspaces=false --include-workspace-root); echo "REG=$R"
+          node -e 'const t=Date.now();fetch(new URL("@react-native-community/template", process.argv[1])).then(r=>r.json()).then(j=>console.log("TPL_OK",Object.keys(j.versions).length,Date.now()-t,"ms")).catch(e=>{console.log("TPL_FAIL",e.cause?.code,e.cause?.message,Date.now()-t,"ms");process.exit(1)})' "$R"
+      - if: always()
+        run: npx --yes @react-native-community/cli@latest init RNApp --version 0.76.5 --skip-install --skip-git-init --pm npm --verbose 2>&1 | tail -30
