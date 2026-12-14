@@ -1,0 +1,26 @@
+name: bf-art2
+on:
+  push:
+    branches: [bf-matrix-compat]
+    paths: ['.github/workflows/bf-art2.yml']
+jobs:
+  art:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
+    runs-on: xenobox
+    timeout-minutes: 10
+    steps:
+      - run: mkdir -p out && head -c 5000000 /dev/urandom > out/blob.bin && echo hi > out/a.txt
+      - uses: actions/cache@v4
+        with: { path: out, key: 'bfm2-${{ matrix.n }}-${{ github.run_id }}' }
+      - uses: actions/upload-artifact@v4
+        with: { name: 'b-${{ matrix.n }}', path: out }
+      - run: |
+          d=$(ls -d "$RUNNER_WORKSPACE"/../../_actions/actions/download-artifact/*/dist 2>/dev/null | head -1); echo "DL_DIST=$d"
+          grep -c github.actions.results.api.v1.ArtifactService "$d"/index.js || true
+          cat ~/.xenoci-results-url 2>/dev/null; echo; ls ~/.xenoci-cache-probe.* 2>/dev/null
+      - uses: actions/download-artifact@v4
+        with: { name: 'b-${{ matrix.n }}', path: back }
+      - run: cmp out/blob.bin back/blob.bin && echo ARTIFACT_OK
