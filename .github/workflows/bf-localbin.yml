@@ -1,0 +1,12 @@
+name: bf-localbin
+on:
+  push:
+    branches: [bf-matrix-compat]
+    paths: ['.github/workflows/bf-localbin.yml']
+jobs:
+  uv:
+    runs-on: xenobox
+    timeout-minutes: 10
+    steps:
+      - run: curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
+      - run: uv --version
