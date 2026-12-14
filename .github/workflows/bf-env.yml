@@ -1,0 +1,15 @@
+name: bf-env
+on:
+  push:
+    branches: [main, bf-matrix-compat]
+    paths: ['.github/workflows/bf-env.yml']
+jobs:
+  env:
+    runs-on: xenobox
+    timeout-minutes: 10
+    steps:
+      - run: env | cut -d= -f1 | sort > env.txt; cat env.txt | tr '\n' ' '; echo
+      - run: |
+          for v in ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME JAVA_HOME JAVA_HOME_17_X64 JAVA_HOME_21_X64 JAVA_HOME_17_arm64 JAVA_HOME_21_arm64 GOROOT_1_23_X64 XCODE_16_DEVELOPER_DIR XCODE_26_DEVELOPER_DIR DOTNET_ROOT CONDA PIPX_BIN_DIR PIPX_HOME BOOTSTRAP_HASKELL_NONINTERACTIVE HOMEBREW_NO_AUTO_UPDATE HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS NVM_DIR RCT_NO_LAUNCH_PACKAGER RUNNER_TEMP RUNNER_TOOL_CACHE LANG LC_ALL; do printf '%s=%s\n' "$v" "${!v-<unset>}"; done
+          locale; ulimit -n; sysctl -n hw.ncpu; df -h / | tail -1
+          ls ~/Library/Android/sdk 2>&1 | head -3; ls /Applications | tr '\n' ' '
