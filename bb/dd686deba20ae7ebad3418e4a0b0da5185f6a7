@@ -1,0 +1,14 @@
+.github/workflows/bf-rnfetch.yml
+  h_e90f0321dd544b 1-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bbdd686deba20ae7ebad3418e4a0b0da5185f6a7",
+  "prompts": {},
+  "humans": {
+    "h_e90f0321dd544b": {
+      "author": "001005HS <99410048+001005HS@users.noreply.github.com>"
+    }
+  }
+}
