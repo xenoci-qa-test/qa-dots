@@ -1,0 +1,67 @@
+
+name: QA Dots Box Unicode source path fingerprints
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  unicode-source-hash:
+    if: github.head_ref == 'dots-qa-box-unicode-source-hash' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare equivalent Korean filenames in separate local roots
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/home"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" "$PWD/qa-fixture/qa-ios-release" <<'PY' | tee "$evidence/comparison.jsonl"
+          import json
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import unicodedata
+          tmp, out, fixture = map(pathlib.Path, sys.argv[1:])
+          env = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          canonical = unicodedata.normalize("NFC", "한글 설정.swift")
+          hashes = {}
+          for variant in ("NFC", "NFD"):
+              root = tmp / variant
+              shutil.copytree(fixture, root)
+              name = unicodedata.normalize(variant, canonical)
+              (root / name).write_bytes(b"// identical synthetic QA source\n")
+              disk = [p.name for p in root.iterdir() if unicodedata.normalize("NFC", p.name) == canonical]
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json"],
+                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{variant}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{variant}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              data = json.loads(p.stdout)
+              listed = [name for name in data.get("files", []) if unicodedata.normalize("NFC", name) == canonical]
+              hashes[variant] = data.get("source_hash")
+              print(json.dumps({"case": variant, "input_name_utf8": name.encode().hex(),
+                                "disk_names_utf8": [v.encode().hex() for v in disk],
+                                "preview_names_utf8": [v.encode().hex() for v in listed],
+                                "source_hash": hashes[variant], "exit": p.returncode}, ensure_ascii=True))
+              assert len(disk) == 1 and len(listed) == 1 and p.returncode == 0 and hashes[variant]
+          print(json.dumps({"same_source_hash": hashes["NFC"] == hashes["NFD"]}))
+          PY
+      - name: Save local source filename evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: qa-box-unicode-source-hash
+          path: evidence/
+          retention-days: 3
+
