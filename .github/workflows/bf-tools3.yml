@@ -1,0 +1,29 @@
+name: bf-tools3
+on: { push: { paths: ['.github/workflows/bf-tools3.yml'] }, workflow_dispatch: {} }
+jobs:
+  t:
+    runs-on: xenobox
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: env-extra
+        run: |
+          for v in RUNNER_OS RUNNER_ARCH RUNNER_NAME RUNNER_TEMP RUNNER_ENVIRONMENT GITHUB_WORKSPACE CI LANG LC_ALL TMPDIR HOMEBREW_PREFIX HOMEBREW_CELLAR SSL_CERT_FILE NODE_OPTIONS GEM_HOME BUNDLE_PATH PYTHONUSERBASE CONDA DOTNET_ROOT VCPKG_INSTALLATION_ROOT; do echo "$v=${!v-<unset>}"; done
+          ulimit -n; ulimit -u; sysctl -n hw.ncpu hw.memsize; df -h / | tail -1
+          xcrun --show-sdk-path; xcrun simctl list runtimes | tail -3
+          defaults read com.apple.dt.Xcode IDESkipMacroFingerprintValidation 2>&1 || echo MACRO_FP_UNSET
+          defaults read com.apple.dt.Xcode IDESkipPackagePluginFingerprintValidatation 2>&1 || echo PLUGIN_FP_UNSET
+          git config --global --list 2>&1 | head -20
+          ssh-keyscan -T 5 github.com >/dev/null 2>&1 && echo SSH_KEYSCAN_OK || echo SSH_KEYSCAN_FAIL
+          ls ~/.ssh 2>&1; grep -c github.com ~/.ssh/known_hosts 2>/dev/null || echo KNOWN_HOSTS_NONE
+      - name: spm-macro
+        run: |
+          mkdir -p /tmp/m && cd /tmp/m && swift package init --type executable --name M >/dev/null && swift build 2>&1 | tail -2 && echo SPM_OK || echo SPM_FAIL
+      - name: actions-cache
+        uses: actions/cache@v4
+        with: { path: /tmp/m/.build, key: bf-tools3-${{ runner.os }}-${{ github.run_id }} }
+      - name: keychain
+        run: |
+          security list-keychains; security default-keychain
+          security create-keychain -p p build.keychain && security list-keychains -d user -s build.keychain login.keychain && security unlock-keychain -p p build.keychain && echo KC_OK || echo KC_FAIL
+          security delete-keychain build.keychain || true
