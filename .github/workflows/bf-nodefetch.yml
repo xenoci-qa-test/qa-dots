@@ -1,0 +1,16 @@
+name: bf-nodefetch
+on:
+  push:
+    branches: [bf-matrix-compat]
+    paths: ['.github/workflows/bf-nodefetch.yml']
+jobs:
+  f:
+    strategy: { fail-fast: false, matrix: { node: [20, 22, 24] } }
+    runs-on: xenobox
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '${{ matrix.node }}' }
+      - run: |
+          node -v; echo "NODE_USE_ENV_PROXY=$NODE_USE_ENV_PROXY NODE_OPTIONS=$NODE_OPTIONS"; env | grep -i _proxy | sed 's/=.*@/=***@/'
+          node -e 'fetch("https://registry.npmjs.org/react-native").then(r=>console.log("FETCH",r.status)).catch(e=>{console.log("FETCH_FAIL",e.cause?.code||e.message);process.exit(1)})'
