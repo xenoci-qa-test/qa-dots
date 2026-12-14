@@ -1,0 +1,21 @@
+name: rnb-sticky-leak-write
+on:
+  workflow_dispatch:
+    inputs:
+      marker:
+        description: marker string
+        required: true
+jobs:
+  write:
+    runs-on: xenoci-macos
+    timeout-minutes: 10
+    steps:
+      - uses: useblacksmith/stickydisk@v1
+        with:
+          key: rn-hunt-b-leak-K
+          path: stickdir
+      - name: write marker
+        run: |
+          mkdir -p stickdir
+          echo "${{ inputs.marker }}" > stickdir/SECRET_MARKER.txt
+          cat stickdir/SECRET_MARKER.txt
