@@ -1,0 +1,54 @@
+
+name: QA macOS document grouped undo and redo
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-document-undo-group' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Undo and redo two document edits as one action
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/check.swift" <<'SWIFT'
+          import Foundation
+
+          final class Draft {
+              let undo = UndoManager()
+              private(set) var title = "초안"
+              private(set) var body = "처음"
+              init() { undo.groupsByEvent = false }
+              func changeTitle(_ next: String) {
+                  let previous = title
+                  undo.registerUndo(withTarget: self) { $0.changeTitle(previous) }
+                  title = next
+              }
+              func changeBody(_ next: String) {
+                  let previous = body
+                  undo.registerUndo(withTarget: self) { $0.changeBody(previous) }
+                  body = next
+              }
+          }
+          let d = Draft()
+          d.undo.beginUndoGrouping()
+          d.changeTitle("제목 🧪")
+          d.changeBody("수정된 내용")
+          d.undo.endUndoGrouping()
+          precondition(d.title == "제목 🧪" && d.body == "수정된 내용" && d.undo.canUndo)
+          d.undo.undo()
+          print("undo: \(d.title) | \(d.body)")
+          precondition(d.title == "초안" && d.body == "처음" && !d.undo.canUndo && d.undo.canRedo)
+          d.undo.redo()
+          print("redo: \(d.title) | \(d.body)")
+          precondition(d.title == "제목 🧪" && d.body == "수정된 내용" && !d.undo.canRedo)
+          print("MACOS_DOCUMENT_UNDO_GROUP_QA_OK")
+          SWIFT
+          swift "$tmp/check.swift"
+
