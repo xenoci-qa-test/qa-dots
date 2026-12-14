@@ -1,0 +1,18 @@
+name: bf-npmreg
+on:
+  push:
+    branches: [bf-matrix-compat]
+    paths: ['.github/workflows/bf-npmreg.yml']
+jobs:
+  r:
+    runs-on: xenobox
+    timeout-minutes: 10
+    steps:
+      - run: |
+          echo "--- before setup-node"; which -a npm npx node | head; cat ~/.npmrc 2>/dev/null; env | grep -i "npm_config\|NPM_CONFIG" ; npm config get registry
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: |
+          echo "--- after"; which -a npm npx | head; echo "NPMRC:"; cat ~/.npmrc 2>/dev/null; echo "USERCONFIG=$NPM_CONFIG_USERCONFIG"; cat "$NPM_CONFIG_USERCONFIG" 2>/dev/null; env | grep -i "npm_config" | sed 's/_authToken=.*/_authToken=***/'
+          npm config get registry; npm config ls -l 2>/dev/null | grep -n "registry" | head
+          cat "$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")/etc/npmrc" 2>/dev/null
