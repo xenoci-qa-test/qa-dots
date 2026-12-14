@@ -1,0 +1,71 @@
+
+name: QA Dots Box source path and deletion fingerprint
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  local-source-hash:
+    if: github.head_ref == 'dots-qa-box-source-move' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 31a6ad22f96c0b1b78dea784ca74ca7a5ea6a964
+          path: qa-fixture
+          persist-credentials: false
+      - name: Compare file move, deletion and restoration in local preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$PWD/evidence"
+          tmp="$(mktemp -d)"
+          mkdir -p "$evidence" "$tmp/project" "$tmp/home"
+          ditto "$PWD/qa-fixture/qa-ios-release" "$tmp/project"
+          npm install --prefix "$tmp/cli" --no-audit --no-fund --ignore-scripts \
+            --fetch-retries=0 --fetch-timeout=30000 @xenoci/box@0.2.14 > "$evidence/npm.log" 2>&1
+          python3 - "$tmp" "$evidence" <<'PY' | tee "$evidence/comparison.jsonl"
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          tmp, out = map(pathlib.Path, sys.argv[1:])
+          root = tmp / "project"
+          clean = {"PATH": os.environ["PATH"], "HOME": str(tmp / "home"), "GIT_CONFIG_NOSYSTEM": "1",
+                   "BOX_TELEMETRY": "0", "DO_NOT_TRACK": "1"}
+          before = root / "QAFixtureA.swift"
+          after = root / "QAFixtureB.swift"
+          content = b"// QA synthetic source file for local source-list comparison\n"
+          before.write_bytes(content)
+          for case, name in [("baseline", before.name), ("rename", after.name),
+                             ("delete", None), ("restore", before.name)]:
+              if case == "rename":
+                  before.rename(after)
+              if case == "delete":
+                  after.unlink()
+              if case == "restore":
+                  before.write_bytes(content)
+              p = subprocess.run([str(tmp / "cli/node_modules/.bin/box"), "build", "--dry-run", "--json"],
+                                 cwd=root, env=clean, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+              (out / f"{case}-box.stdout").write_text(p.stdout, encoding="utf-8")
+              (out / f"{case}-box.stderr").write_text(p.stderr, encoding="utf-8")
+              data = json.loads(p.stdout)
+              assert p.returncode == 0 and data.get("source_hash"), data
+              files = data.get("files", [])
+              fixture_paths = sorted(set(files) & {before.name, after.name})
+              print(json.dumps({"case": case, "actual_fixture_path": name, "preview_fixture_paths": fixture_paths,
+                                "fixture_sha256": hashlib.sha256(content).hexdigest() if name else None,
+                                "source_hash": data["source_hash"], "file_count": len(files)}))
+          PY
+      - name: Save local hash diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: box-source-move-diagnostics
+          path: evidence/
+          retention-days: 3
+
