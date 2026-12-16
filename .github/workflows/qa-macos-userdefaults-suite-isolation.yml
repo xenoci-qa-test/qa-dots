@@ -1,0 +1,44 @@
+
+name: QA preferences suite isolation
+on:
+  pull_request:
+    types: [opened]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.head_ref == 'dots-qa-macos-userdefaults-suite-isolation' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: xenoci-macos-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check independent settings in temporary QA suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/check.swift" <<'SWIFT'
+          import Foundation
+
+          let prefix = "com.example.qa." + UUID().uuidString
+          let suiteA = prefix + ".a"
+          let suiteB = prefix + ".b"
+          guard let a = UserDefaults(suiteName: suiteA),
+                let b = UserDefaults(suiteName: suiteB) else { fatalError("cannot create fixture suites") }
+          defer {
+              a.removePersistentDomain(forName: suiteA)
+              b.removePersistentDomain(forName: suiteB)
+          }
+          let field = "qaNoteTitle"
+          a.set("한글 메모 🧪", forKey: field)
+          b.set("", forKey: field)
+          precondition(a.persistentDomain(forName: suiteA)?[field] as? String == "한글 메모 🧪")
+          precondition(b.persistentDomain(forName: suiteB)?[field] as? String == "")
+          a.removeObject(forKey: field)
+          precondition(a.persistentDomain(forName: suiteA)?[field] == nil)
+          precondition(b.persistentDomain(forName: suiteB)?[field] as? String == "")
+          print("suite_a_after_remove=missing suite_b_after_remove=empty")
+          print("MACOS_USERDEFAULTS_SUITE_ISOLATION_QA_OK")
+          SWIFT
+          swift "$tmp/check.swift"
+
